@@ -48,6 +48,6 @@ jobs:
     name: Security
     permissions:
       contents: read
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] actionlint does not know the $/ syntax yet
     with:
       build-and-test: false
