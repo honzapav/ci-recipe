@@ -112,7 +112,7 @@ Seznam cest je v repu aplikace v `.github/protected-files.json`; kontrola ho čt
   "immutable": ["supabase/migrations/*.sql"],
   "never": ["docs/specs/**"],
   "approval": ["scripts/ds-drift.mjs"],
-  "shrinkOnly": ["checks/*-waivers.json"],
+  "shrinkOnly": ["checks/*-waivers.json", { "path": "pnpm-workspace.yaml", "key": "auditConfig" }],
   "generated": ["src/tempo-tokens.css"]
 }
 ```
@@ -122,12 +122,14 @@ Seznam cest je v repu aplikace v `.github/protected-files.json`; kontrola ho čt
 | `immutable` | Soubor, který už je na základní větvi, se nemění, nepřejmenovává ani nemaže. Nový soubor projde. | schválí |
 | `never` | Soubor na základní větvi se v PR nemění vůbec. Nový soubor projde. | nepomůže |
 | `approval` | Jakákoli změna včetně přidání. | schválí |
-| `shrinkOnly` | JSON smí jen ubývat (výjimky). Přidání nebo změna položky potřebuje štítek. | schválí |
+| `shrinkOnly` | JSON nebo YAML smí jen ubývat (výjimky). Přidání nebo změna položky potřebuje štítek. Položka je glob (celý soubor) nebo `{ "path": <glob>, "key": <klíč nejvyšší úrovně> }`: jen ubývat smí ten klíč, zbytek souboru se mění volně. Soubory `.yaml`/`.yml` se porovnávají po rozboru parserem (`yaml` 2.9.1, ověřený checksum), takže novou položku neschová komentář, prázdný řádek ani kotva; zdvojený klíč nebo neplatný soubor je změna. | schválí |
 | `generated` | Smazání neprojde; změna projde, jen když projde `generated-check-command`. | nepomůže |
 
 Vždy chráněné (`approval`), i bez souboru se seznamem: `.github/workflows/**`, `.github/actions/**`, `.github/protected-files.json`, `.gitleaks.toml`, `.gitleaksignore`, `.semgrepignore`, `.github/zizmor.yml`, `zizmor.yml`.
 
 Štítek dává jen člověk, který změnu viděl. Push nebo znovuotevření PR štítek odebere.
+
+Cesty se čtou z `git diff -z`, takže pravidla platí i pro soubory s diakritikou nebo uvozovkami v názvu.
 
 ## Výjimky z nálezů
 

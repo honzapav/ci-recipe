@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   evaluate,
@@ -82,4 +86,90 @@ test('config validation', () => {
   assert.throws(() => parseConfig('[]'), /object/);
   assert.deepEqual(parseConfig(null).never, []);
   assert.deepEqual(parseConfig('{"$comment": "x"}').immutable, []);
+});
+
+const { parse: parseYaml } = await import('yaml');
+
+test('shrinkOnly with a key: only that YAML key must shrink', () => {
+  const ws = (...ghsas) =>
+    `packages:\n  - studio\noverrides:\n  ws: 8.23.0\nauditConfig:\n  ignoreGhsas:\n${ghsas.map((g) => `    - ${g}\n`).join('')}`;
+  const cfg = { shrinkOnly: [{ path: 'pnpm-workspace.yaml', key: 'auditConfig' }] };
+  const check = (before, after, status = 'M') =>
+    evaluate(
+      parseNameStatus(`${status}\tpnpm-workspace.yaml`),
+      parseConfig(JSON.stringify(cfg)),
+      () => ({ before, after }),
+      parseYaml,
+    ).approvable.length;
+  const before = ws('GHSA-1', 'GHSA-2');
+  assert.equal(check(before, ws('GHSA-2')), 0, 'removing an entry passes');
+  assert.equal(check(before, before.replace('ws: 8.23.0', 'ws: 8.24.0')), 0, 'outside the key passes');
+  assert.equal(check(before, ws('GHSA-1', 'GHSA-2', 'GHSA-3')), 1, 'a new entry needs the label');
+  for (const after of [
+    before.replace('auditConfig:\n', 'auditConfig:\n# comment\n') + '    - GHSA-3\n',
+    before.replace('auditConfig:\n', 'auditConfig:\n\n') + '    - GHSA-3\n',
+    `${before}    # only a comment\n    - GHSA-3\n`,
+  ]) {
+    assert.equal(check(before, after), 1, 'a comment or blank line does not hide a new entry');
+  }
+  assert.equal(check(before, `${before}auditConfig:\n  ignoreGhsas: []\n`), 1, 'duplicate key');
+  assert.equal(check(before, `${before}  - : [\n`), 1, 'invalid YAML');
+  assert.equal(check(before, '', 'D'), 1, 'deleting the file needs the label');
+});
+
+test('shrinkOnly: a YAML file without a parser counts as a change', () => {
+  const r = evaluate(
+    parseNameStatus('M\tw.yaml'),
+    parseConfig('{"shrinkOnly": ["w.yaml"]}'),
+    () => ({ before: 'a: [1]\n', after: 'a: []\n' }),
+  );
+  assert.deepEqual(r.approvable.map((f) => f.path), ['w.yaml']);
+});
+
+test('shrinkOnly: a whole YAML document may only shrink', () => {
+  const r = evaluate(
+    parseNameStatus('M\tw.yml\nM\tx.yml'),
+    parseConfig('{"shrinkOnly": ["*.yml"]}'),
+    (p) => ({ 'w.yml': { before: 'a: [1, 2]\n', after: 'a: [2]\n' }, 'x.yml': { before: 'a: 1\n', after: 'a: 2\n' } })[p],
+    parseYaml,
+  );
+  assert.deepEqual(r.approvable.map((f) => f.path), ['x.yml']);
+});
+
+test('config validation of shrinkOnly entries', () => {
+  assert.deepEqual(parseConfig('{"shrinkOnly": ["a.json", {"path": "b.yaml", "key": "k"}]}').shrinkOnly, [
+    { path: 'a.json', key: null },
+    { path: 'b.yaml', key: 'k' },
+  ]);
+  assert.throws(() => parseConfig('{"shrinkOnly": [{"path": "b.yaml"}]}'), /shrinkOnly/);
+  assert.throws(() => parseConfig('{"shrinkOnly": [{"path": "b.yaml", "key": "k", "x": 1}]}'), /shrinkOnly/);
+  assert.throws(() => parseConfig('{"shrinkOnly": "a.json"}'), /array/);
+});
+
+test('git diff -z: non-ASCII and quoted paths still match the rules', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'protected-files-'));
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+    });
+  try {
+    git('init', '-q');
+    writeFileSync(join(dir, 'a.txt'), 'a\n');
+    git('add', '-A');
+    git('commit', '-qm', 'base');
+    mkdirSync(join(dir, '.github/workflows'), { recursive: true });
+    writeFileSync(join(dir, '.github/workflows/é.yml'), 'name: x\n');
+    writeFileSync(join(dir, '.github/workflows/a "quoted" name.yml'), 'name: y\n');
+    git('add', '-A');
+    git('commit', '-qm', 'change');
+    const changes = parseNameStatus(git('diff', '--name-status', '--no-renames', '-z', 'HEAD~1', 'HEAD'));
+    const r = evaluate(changes, parseConfig(null), noRead);
+    assert.deepEqual(r.approvable.map((f) => f.path).sort(), [
+      '.github/workflows/a "quoted" name.yml',
+      '.github/workflows/é.yml',
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

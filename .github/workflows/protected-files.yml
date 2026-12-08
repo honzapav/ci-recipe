@@ -40,6 +40,18 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           package-manager-cache: false
+      # The YAML parser for shrinkOnly .yaml/.yml files (MIT, no dependencies),
+      # from the npm registry by checksum, not from the pull request's lockfile.
+      - name: Install the YAML parser
+        env:
+          YAML_VERSION: 2.9.1
+          YAML_SHA256: 4ef6c54cf559b8a207b7b518378230805a1c84af239b14960e8c67c7d59de5d3
+        run: |
+          archive="$RUNNER_TEMP/yaml-$YAML_VERSION.tgz"
+          curl -fsSL -o "$archive" "https://registry.npmjs.org/yaml/-/yaml-$YAML_VERSION.tgz"
+          echo "$YAML_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/node_modules/yaml"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/node_modules/yaml" --strip-components=1
       - name: Check protected files against the base
         env:
           BASE_REF: ${{ github.base_ref }}
@@ -63,8 +75,14 @@ jobs:
           //   never       file already on the base is never modified, deleted or renamed
           //               in a pull request. Label does not help.
           //   approval    any change, including adding a file, needs the label.
-          //   shrinkOnly  JSON file may only lose entries (waivers); anything else needs
-          //               the label.
+          //   shrinkOnly  JSON or YAML file may only lose entries (waivers); anything else
+          //               needs the label. An entry is a glob (the whole document) or
+          //               { "path": <glob>, "key": <top-level key> }: only that key may
+          //               only lose entries and the rest of the file changes freely.
+          //               Files ending in .yaml or .yml are parsed as YAML (yaml package,
+          //               installed by the workflow); comments, blank lines, anchors and
+          //               layout therefore cannot hide a new entry, and a duplicate key
+          //               counts as a change.
           //   generated   a copy produced by a generator: deleting or renaming is blocked;
           //               adding or modifying passes only when the generator check
           //               command (workflow input) succeeds.
@@ -74,9 +92,13 @@ jobs:
           // A human approves with the pull request label `human-approved`
           // (HUMAN_APPROVED=1); a push or reopen revokes it.
           //
+          // Paths come from `git diff -z`: without it git quotes a path with non-ASCII or
+          // special characters ("\303\251.yml") and such a path would match no rule.
+          //
           //   node protected-files.mjs <base-ref>
           //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
-          // Exit: 0 pass, 1 findings, 2 setup error. No dependencies.
+          // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
+          // loaded when a YAML file under shrinkOnly changes.
           import { execFileSync, spawnSync } from 'node:child_process';
           import { pathToFileURL } from 'node:url';
 
@@ -125,6 +147,9 @@ jobs:
             return (path) => res.some((re) => re.test(path));
           };
 
+          /** True for paths parsed as YAML under shrinkOnly. */
+          export const isYamlPath = (path) => /\.ya?ml$/i.test(path);
+
           /** Validates the parsed config; returns it normalised or throws. */
           export function parseConfig(text) {
             if (text === null || text === undefined || text.trim() === '') return normalise({});
@@ -144,6 +169,13 @@ jobs:
             const out = {};
             for (const key of KEYS) {
               const value = raw[key] ?? [];
+              if (key === 'shrinkOnly') {
+                if (!Array.isArray(value)) {
+                  throw new Error(`${CONFIG_PATH}: "shrinkOnly" must be an array`);
+                }
+                out.shrinkOnly = value.map(shrinkEntry);
+                continue;
+              }
               if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
                 throw new Error(`${CONFIG_PATH}: "${key}" must be an array of glob strings`);
               }
@@ -153,8 +185,40 @@ jobs:
             return out;
           }
 
-          /** `git diff --name-status --no-renames` lines to { status, path }. */
+          /** shrinkOnly entry: a glob string or { path, key }; returns { path, key|null }. */
+          function shrinkEntry(entry) {
+            if (typeof entry === 'string') return { path: entry, key: null };
+            const ok =
+              typeof entry === 'object' &&
+              entry !== null &&
+              !Array.isArray(entry) &&
+              typeof entry.path === 'string' &&
+              typeof entry.key === 'string' &&
+              entry.key !== '' &&
+              Object.keys(entry).every((k) => k === 'path' || k === 'key');
+            if (!ok) {
+              throw new Error(
+                `${CONFIG_PATH}: a "shrinkOnly" entry is a glob string or {"path": <glob>, "key": <top-level key>}`,
+              );
+            }
+            return { path: entry.path, key: entry.key };
+          }
+
+          /**
+           * `git diff --name-status --no-renames` output to { status, path }. With -z
+           * (what main runs) fields are NUL-separated: status, path, status, path, ...
+           * Without NULs the text is read as tab-separated lines (tests).
+           */
           export function parseNameStatus(text) {
+            if (text.includes('\0')) {
+              const fields = text.split('\0');
+              if (fields.at(-1) === '') fields.pop();
+              const changes = [];
+              for (let i = 0; i + 1 < fields.length; i += 2) {
+                changes.push({ status: fields[i].slice(0, 1), path: fields[i + 1] });
+              }
+              return changes;
+            }
             return text
               .split('\n')
               .filter((line) => line !== '')
@@ -187,14 +251,39 @@ jobs:
           }
 
           /**
+           * True when the shrinkOnly file only lost entries: the whole document, or only
+           * the top-level `key` when the entry names one (the rest may change). JSON
+           * unless the path ends in .yaml/.yml, which `parseYaml` reads. Anything that
+           * does not parse counts as a change.
+           */
+          export function shrinksOnly(path, key, { before, after }, parseYaml) {
+            const parse = isYamlPath(path)
+              ? (text) => {
+                  if (typeof parseYaml !== 'function') throw new Error('no YAML parser');
+                  return parseYaml(text);
+                }
+              : (text) => JSON.parse(text);
+            const pick = (doc) => (key === null ? doc : isObject(doc) ? (doc[key] ?? {}) : {});
+            try {
+              return onlyRemoves(pick(parse(before)), pick(parse(after)));
+            } catch {
+              return false;
+            }
+          }
+
+          /**
            * Pure rules. `changes` from parseNameStatus, `config` from parseConfig.
            * `read(path)` returns { before, after } file contents (shrinkOnly only).
+           * `parseYaml(text)` parses YAML (shrinkOnly .yaml/.yml only).
            * Returns { blocked, approvable, generated }: `blocked` fails always,
            * `approvable` fails without the label, `generated` lists paths the caller
            * must verify with the generator check.
            */
-          export function evaluate(changes, config, read) {
-            const is = Object.fromEntries(KEYS.map((key) => [key, matcher(config[key])]));
+          export function evaluate(changes, config, read, parseYaml) {
+            const is = Object.fromEntries(
+              KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
+            );
+            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ re: globToRegExp(path), key }));
             const blocked = [];
             const approvable = [];
             const generated = [];
@@ -232,12 +321,13 @@ jobs:
                 });
                 continue;
               }
-              if (is.shrinkOnly(path)) {
+              const rules = shrinkRules.filter(({ re }) => re.test(path));
+              if (rules.length > 0) {
                 let ok = false;
                 if (status === 'M' || status === 'T') {
                   try {
-                    const { before, after } = read(path);
-                    ok = onlyRemoves(JSON.parse(before), JSON.parse(after));
+                    const contents = read(path);
+                    ok = rules.every(({ key }) => shrinksOnly(path, key, contents, parseYaml));
                   } catch {
                     ok = false;
                   }
@@ -257,7 +347,22 @@ jobs:
             return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
           }
 
-          function main() {
+          /** Loads the yaml package when a changed path needs it; null otherwise. */
+          async function loadYaml(changes, config) {
+            const needed = changes.some(
+              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+            );
+            if (!needed) return null;
+            try {
+              const { parse } = await import('yaml');
+              return (text) => parse(text);
+            } catch {
+              console.error('::error::Protected files: a YAML file under shrinkOnly changed, but the yaml package is not installed.');
+              process.exit(2);
+            }
+          }
+
+          async function main() {
             const base = process.argv[2];
             if (!base) {
               console.error('usage: protected-files.mjs <base-ref>');
@@ -270,7 +375,7 @@ jobs:
             let diff;
             try {
               mergeBase = git(['merge-base', base, 'HEAD']).trim();
-              diff = git(['diff', '--name-status', '--no-renames', `${mergeBase}`, 'HEAD']);
+              diff = git(['diff', '--name-status', '--no-renames', '-z', `${mergeBase}`, 'HEAD']);
             } catch {
               console.error(`::error::Protected files: git could not diff against ${base} (fetch-depth: 0?).`);
               process.exit(2);
@@ -290,10 +395,17 @@ jobs:
               process.exit(2);
             }
 
-            const { blocked, approvable, generated } = evaluate(parseNameStatus(diff), config, (path) => ({
-              before: git(['show', `${mergeBase}:${path}`]),
-              after: git(['show', `HEAD:${path}`]),
-            }));
+            const changes = parseNameStatus(diff);
+            const parseYaml = await loadYaml(changes, config);
+            const { blocked, approvable, generated } = evaluate(
+              changes,
+              config,
+              (path) => ({
+                before: git(['show', `${mergeBase}:${path}`]),
+                after: git(['show', `HEAD:${path}`]),
+              }),
+              parseYaml,
+            );
 
             if (generated.length > 0) {
               if (generatedCheck === '') {
@@ -332,7 +444,7 @@ jobs:
             process.exit(failed === 0 ? 0 : 1);
           }
 
-          if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) main();
+          if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
           CHECKER
           node "$RUNNER_TEMP/protected-files.mjs" "origin/$BASE_REF"
 
