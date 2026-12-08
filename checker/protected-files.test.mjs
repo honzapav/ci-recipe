@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import {
   evaluate,
+  yamlApi,
   globToRegExp,
   onlyRemoves,
   parseConfig,
@@ -88,7 +89,7 @@ test('config validation', () => {
   assert.deepEqual(parseConfig('{"$comment": "x"}').immutable, []);
 });
 
-const { parse: parseYaml } = await import('yaml');
+const parseYaml = yamlApi(await import('yaml'));
 
 test('shrinkOnly with a key: only that YAML key must shrink', () => {
   const ws = (...ghsas) =>
@@ -172,4 +173,52 @@ test('git diff -z: non-ASCII and quoted paths still match the rules', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('shrinkOnly with a key: merge keys and aliases cannot hide an entry', () => {
+  const cfg = parseConfig('{"shrinkOnly": [{"path": "w.yaml", "key": "auditConfig"}]}');
+  const check = (before, after) =>
+    evaluate(parseNameStatus('M\tw.yaml'), cfg, () => ({ before, after }), parseYaml).approvable.length;
+  const before = 'auditConfig:\n  ignoreGhsas: [A]\n';
+  // The key moves into a merged mapping with a new entry.
+  assert.equal(check(before, 'extra: &x\n  ignoreGhsas: [A, B]\n<<: {auditConfig: *x}\n'), 1);
+  assert.equal(check(before, '<<: {auditConfig: {ignoreGhsas: [A, B]}}\n'), 1);
+  // The key disappears while a merge key brings it back.
+  assert.equal(check(before, 'base: &b {auditConfig: {ignoreGhsas: [A, B]}}\n<<: *b\n'), 1);
+  // An alias at the top level.
+  assert.equal(check(before, 'x: &x {ignoreGhsas: [A]}\nauditConfig: *x\n'), 1);
+  assert.equal(check(before, 'auditConfig:\n  ignoreGhsas: []\n'), 0, 'plain removal still passes');
+});
+
+test('shrinkOnly: merge keys are resolved for a whole YAML document', () => {
+  const r = evaluate(
+    parseNameStatus('M\tw.yaml'),
+    parseConfig('{"shrinkOnly": ["w.yaml"]}'),
+    () => ({ before: 'a: [1]\n', after: 'a: [1]\n<<: {b: [2]}\n' }),
+    parseYaml,
+  );
+  assert.deepEqual(r.approvable.map((f) => f.path), ['w.yaml']);
+});
+
+test('shrinkOnly with a key: a document that is not a mapping is a change', () => {
+  for (const [path, before, after] of [
+    ['w.yaml', 'auditConfig: {ignoreGhsas: [A]}\n', '- auditConfig\n'],
+    ['w.yaml', 'auditConfig: {ignoreGhsas: [A]}\n', 'just text\n'],
+    ['w.json', '{"k": [1]}', '[]'],
+    ['w.json', '[]', '{"k": [1]}'],
+  ]) {
+    const r = evaluate(
+      parseNameStatus(`M\t${path}`),
+      parseConfig(JSON.stringify({ shrinkOnly: [{ path, key: 'k' }, { path: 'w.yaml', key: 'auditConfig' }] })),
+      () => ({ before, after }),
+      parseYaml,
+    );
+    assert.deepEqual(r.approvable.map((f) => f.path), [path], `${path}: ${after}`);
+  }
+});
+
+test('shrinkOnly: a type change (file to symlink) always needs the label', () => {
+  const read = () => ({ before: '{"a": [1, 2]}', after: '{"a": [1]}' });
+  const r = evaluate(parseNameStatus('T\tw.json'), parseConfig('{"shrinkOnly": ["w.json"]}'), read, parseYaml);
+  assert.deepEqual(r.approvable.map((f) => f.path), ['w.json']);
 });

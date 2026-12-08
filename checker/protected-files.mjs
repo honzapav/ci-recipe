@@ -17,9 +17,13 @@
 //               { "path": <glob>, "key": <top-level key> }: only that key may
 //               only lose entries and the rest of the file changes freely.
 //               Files ending in .yaml or .yml are parsed as YAML (yaml package,
-//               installed by the workflow); comments, blank lines, anchors and
-//               layout therefore cannot hide a new entry, and a duplicate key
-//               counts as a change.
+//               installed by the workflow) with merge keys resolved; comments,
+//               blank lines, anchors and layout therefore cannot hide a new
+//               entry, and a duplicate key counts as a change. With a key, a
+//               top-level merge key (<<) or alias on either side, or a document
+//               that is not a mapping, counts as a change. Only a modification
+//               (git status M) can pass; a type change (T, e.g. file to
+//               symlink) always needs the label.
 //   generated   a copy produced by a generator: deleting or renaming is blocked;
 //               adding or modifying passes only when the generator check
 //               command (workflow input) succeeds.
@@ -188,21 +192,53 @@ export function onlyRemoves(before, after) {
 }
 
 /**
+ * YAML helpers from the yaml package module: `parse` resolves merge keys
+ * (`<<: *anchor`), `indirect` tells whether the top-level mapping uses a merge
+ * key or an alias (or the document itself is an alias), which a key-scoped
+ * rule does not accept. Both throw on invalid YAML or a duplicate key.
+ */
+export function yamlApi(mod) {
+  const document = (text, options) => {
+    const doc = mod.parseDocument(text, options);
+    if (doc.errors.length > 0) throw doc.errors[0];
+    return doc;
+  };
+  return {
+    parse: (text) => document(text, { merge: true }).toJS(),
+    indirect: (text) => {
+      const root = document(text).contents;
+      if (mod.isAlias(root)) return true;
+      if (!mod.isMap(root)) return false;
+      return root.items.some(
+        (pair) =>
+          mod.isAlias(pair.key) ||
+          mod.isAlias(pair.value) ||
+          (mod.isScalar(pair.key) && pair.key.value === '<<'),
+      );
+    },
+  };
+}
+
+/**
  * True when the shrinkOnly file only lost entries: the whole document, or only
  * the top-level `key` when the entry names one (the rest may change). JSON
- * unless the path ends in .yaml/.yml, which `parseYaml` reads. Anything that
- * does not parse counts as a change.
+ * unless the path ends in .yaml/.yml, which `yaml` (from yamlApi) reads.
+ * Anything that does not parse counts as a change; with a key, so does a
+ * document that is not a mapping or a YAML document with a top-level merge
+ * key or alias.
  */
-export function shrinksOnly(path, key, { before, after }, parseYaml) {
-  const parse = isYamlPath(path)
-    ? (text) => {
-        if (typeof parseYaml !== 'function') throw new Error('no YAML parser');
-        return parseYaml(text);
-      }
-    : (text) => JSON.parse(text);
-  const pick = (doc) => (key === null ? doc : isObject(doc) ? (doc[key] ?? {}) : {});
+export function shrinksOnly(path, key, { before, after }, yaml) {
   try {
-    return onlyRemoves(pick(parse(before)), pick(parse(after)));
+    let parse = (text) => JSON.parse(text);
+    if (isYamlPath(path)) {
+      if (!yaml) throw new Error('no YAML parser');
+      if (key !== null && (yaml.indirect(before) || yaml.indirect(after))) return false;
+      parse = yaml.parse;
+    }
+    const docs = [parse(before), parse(after)];
+    if (key === null) return onlyRemoves(docs[0], docs[1]);
+    if (!docs.every(isObject)) return false;
+    return onlyRemoves(docs[0][key] ?? {}, docs[1][key] ?? {});
   } catch {
     return false;
   }
@@ -211,12 +247,12 @@ export function shrinksOnly(path, key, { before, after }, parseYaml) {
 /**
  * Pure rules. `changes` from parseNameStatus, `config` from parseConfig.
  * `read(path)` returns { before, after } file contents (shrinkOnly only).
- * `parseYaml(text)` parses YAML (shrinkOnly .yaml/.yml only).
+ * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
  * Returns { blocked, approvable, generated }: `blocked` fails always,
  * `approvable` fails without the label, `generated` lists paths the caller
  * must verify with the generator check.
  */
-export function evaluate(changes, config, read, parseYaml) {
+export function evaluate(changes, config, read, yaml) {
   const is = Object.fromEntries(
     KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
   );
@@ -261,10 +297,10 @@ export function evaluate(changes, config, read, parseYaml) {
     const rules = shrinkRules.filter(({ re }) => re.test(path));
     if (rules.length > 0) {
       let ok = false;
-      if (status === 'M' || status === 'T') {
+      if (status === 'M') {
         try {
           const contents = read(path);
-          ok = rules.every(({ key }) => shrinksOnly(path, key, contents, parseYaml));
+          ok = rules.every(({ key }) => shrinksOnly(path, key, contents, yaml));
         } catch {
           ok = false;
         }
@@ -291,8 +327,7 @@ async function loadYaml(changes, config) {
   );
   if (!needed) return null;
   try {
-    const { parse } = await import('yaml');
-    return (text) => parse(text);
+    return yamlApi(await import('yaml'));
   } catch {
     console.error('::error::Protected files: a YAML file under shrinkOnly changed, but the yaml package is not installed.');
     process.exit(2);
@@ -333,7 +368,7 @@ async function main() {
   }
 
   const changes = parseNameStatus(diff);
-  const parseYaml = await loadYaml(changes, config);
+  const yaml = await loadYaml(changes, config);
   const { blocked, approvable, generated } = evaluate(
     changes,
     config,
@@ -341,7 +376,7 @@ async function main() {
       before: git(['show', `${mergeBase}:${path}`]),
       after: git(['show', `HEAD:${path}`]),
     }),
-    parseYaml,
+    yaml,
   );
 
   if (generated.length > 0) {
