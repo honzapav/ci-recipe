@@ -1,0 +1,375 @@
+# CI recipe (reusable). One standard set of checks for every repo of this
+# owner: install, Biome, typecheck, tests, build, Fallow audit, type-aware
+# Oxlint, and the security scans Gitleaks, Semgrep and zizmor. Every step can be
+# switched off by an input; commands default to the repo's package.json script
+# of the same name when it exists.
+#
+# Runs with a read-only token and no secrets: code from a pull request is
+# untrusted until review. Inputs reach shell steps only through env.
+# Job names are stable, so they can become required status checks later:
+#   <caller job name> / Build and test
+#   <caller job name> / Secrets (Gitleaks)
+#   <caller job name> / SAST (Semgrep)
+#   <caller job name> / Workflows (zizmor)
+name: CI recipe
+
+on:
+  workflow_call:
+    inputs:
+      build-and-test:
+        description: Run the Node.js job (install, Biome, typecheck, tests, build, Fallow, Oxlint). Off for repos in another language.
+        type: boolean
+        default: true
+      node-version:
+        description: Node.js version.
+        type: string
+        default: '24'
+      pnpm-version:
+        description: pnpm version when package.json has no packageManager field.
+        type: string
+        default: ''
+      install-command:
+        description: Install command. Empty = detect from the lockfile (pnpm install --frozen-lockfile or npm ci).
+        type: string
+        default: ''
+      cache:
+        description: Cache the package manager store (setup-node).
+        type: boolean
+        default: true
+      cache-dependency-path:
+        description: Lockfile path(s) for the cache key when there is more than one lockfile (newline separated).
+        type: string
+        default: ''
+      biome:
+        description: Run Biome.
+        type: boolean
+        default: true
+      biome-scope:
+        description: all = `biome ci` on the whole repo; changed = on pull requests `biome ci` only on files the PR changes (for repos not yet cleaned up).
+        type: string
+        default: all
+      biome-lint-all:
+        description: With biome-scope changed, also run `biome lint` on the whole repo (lint clean, format not yet).
+        type: boolean
+        default: true
+      biome-args:
+        description: Extra arguments for Biome, space separated (for example --error-on-warnings).
+        type: string
+        default: ''
+      biome-version:
+        description: Biome version used when the repo does not install @biomejs/biome itself.
+        type: string
+        default: 2.6.10
+      typecheck-command:
+        description: Typecheck command. auto = the `typecheck` script when package.json has one; skip = do not run.
+        type: string
+        default: auto
+      test-command:
+        description: Test command. auto = the `test` script when package.json has one; skip = do not run.
+        type: string
+        default: auto
+      build-command:
+        description: Build command. auto = the `build` script when package.json has one; skip = do not run.
+        type: string
+        default: auto
+      fallow:
+        description: Run the Fallow audit on pull requests (fails only on findings the PR adds).
+        type: boolean
+        default: true
+      fallow-version:
+        description: Fallow version.
+        type: string
+        default: 3.28.0
+      oxlint:
+        description: Run type-aware Oxlint when the repo has .oxlintrc.json.
+        type: boolean
+        default: true
+      oxlint-version:
+        description: Oxlint version used when the repo does not install oxlint itself.
+        type: string
+        default: 1.97.0
+      oxlint-tsgolint-version:
+        description: oxlint-tsgolint version used when the repo does not install oxlint itself.
+        type: string
+        default: 7.0.2009
+      gitleaks:
+        description: Scan for secrets with Gitleaks (pull request = its commits, push = full history).
+        type: boolean
+        default: true
+      semgrep:
+        description: Run Semgrep CE (pull request = new findings only, push = whole repo).
+        type: boolean
+        default: true
+      semgrep-configs:
+        description: Semgrep rulesets, space separated.
+        type: string
+        default: p/default p/typescript p/secrets
+      semgrep-severity:
+        description: Lowest Semgrep severity that fails the job (INFO, WARNING, ERROR).
+        type: string
+        default: ERROR
+      zizmor:
+        description: Audit .github/workflows with zizmor.
+        type: boolean
+        default: true
+      zizmor-min-severity:
+        description: Lowest zizmor severity that fails the job (informational, low, medium, high).
+        type: string
+        default: low
+
+permissions: {}
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  SEMGREP_VERSION: 1.188.0
+  ZIZMOR_VERSION: 1.33.1
+  ZIZMOR_SHA256: 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
+
+jobs:
+  build-and-test:
+    name: Build and test
+    if: inputs.build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect the package manager
+        id: pm
+        run: |
+          if [ -f pnpm-lock.yaml ]; then
+            echo "pm=pnpm" >> "$GITHUB_OUTPUT"
+          elif [ -f package-lock.json ]; then
+            echo "pm=npm" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No pnpm-lock.yaml or package-lock.json at the repo root; the recipe supports npm and pnpm."
+            exit 1
+          fi
+
+      - if: steps.pm.outputs.pm == 'pnpm'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ inputs.pnpm-version }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+          cache: ${{ inputs.cache && steps.pm.outputs.pm || '' }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path }}
+
+      - name: Install
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            bash -euo pipefail -c "$INSTALL_COMMAND"
+          elif [ "$PM" = pnpm ]; then
+            pnpm install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+      # Typecheck, Tests and Build share this: COMMAND skip/auto/<shell command>.
+      - name: Prepare the script runner
+        run: |
+          cat > "$RUNNER_TEMP/run-script.sh" <<'RUNSCRIPT'
+          set -euo pipefail
+          case "$COMMAND" in
+            skip | '')
+              echo "skipped ($SCRIPT)"
+              ;;
+            auto)
+              if node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$SCRIPT"; then
+                "$PM" run "$SCRIPT"
+              else
+                echo "::notice::package.json has no \"$SCRIPT\" script; step skipped."
+              fi
+              ;;
+            *)
+              bash -euo pipefail -c "$COMMAND"
+              ;;
+          esac
+          RUNSCRIPT
+
+      - name: Biome
+        if: inputs.biome
+        env:
+          SCOPE: ${{ inputs.biome-scope }}
+          LINT_ALL: ${{ inputs.biome-lint-all }}
+          BIOME_ARGS: ${{ inputs.biome-args }}
+          BIOME_VERSION: ${{ inputs.biome-version }}
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          read -ra args <<< "$BIOME_ARGS"
+          if [ -x node_modules/.bin/biome ]; then
+            biome=(node_modules/.bin/biome)
+          else
+            echo "::notice::@biomejs/biome is not installed by the repo; using $BIOME_VERSION"
+            biome=(npx -y "@biomejs/biome@$BIOME_VERSION")
+          fi
+          case "$SCOPE" in
+            all)
+              "${biome[@]}" ci "${args[@]}" .
+              ;;
+            changed)
+              if [ "$LINT_ALL" = true ]; then
+                "${biome[@]}" lint "${args[@]}" .
+              fi
+              if [ "$EVENT" = pull_request ]; then
+                "${biome[@]}" ci --changed --since="origin/$BASE_REF" --no-errors-on-unmatched "${args[@]}"
+              fi
+              ;;
+            *)
+              echo "::error::biome-scope must be all or changed, not $SCOPE"
+              exit 1
+              ;;
+          esac
+
+      - name: Typecheck
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          COMMAND: ${{ inputs.typecheck-command }}
+          SCRIPT: typecheck
+        run: bash "$RUNNER_TEMP/run-script.sh"
+
+      - name: Tests
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          COMMAND: ${{ inputs.test-command }}
+          SCRIPT: test
+        run: bash "$RUNNER_TEMP/run-script.sh"
+
+      - name: Build
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          COMMAND: ${{ inputs.build-command }}
+          SCRIPT: build
+        run: bash "$RUNNER_TEMP/run-script.sh"
+
+      - name: Oxlint (type-aware)
+        if: inputs.oxlint && hashFiles('.oxlintrc.json') != ''
+        env:
+          OXLINT_VERSION: ${{ inputs.oxlint-version }}
+          TSGOLINT_VERSION: ${{ inputs.oxlint-tsgolint-version }}
+        run: |
+          if [ -x node_modules/.bin/oxlint ]; then
+            node_modules/.bin/oxlint --type-aware -c .oxlintrc.json
+          else
+            echo "::notice::oxlint is not installed by the repo; using oxlint $OXLINT_VERSION with oxlint-tsgolint $TSGOLINT_VERSION"
+            npx -y -p "oxlint@$OXLINT_VERSION" -p "oxlint-tsgolint@$TSGOLINT_VERSION" oxlint --type-aware -c .oxlintrc.json
+          fi
+
+      # Fails only on dead code, complexity or duplication the PR introduces.
+      - name: Fallow audit
+        if: inputs.fallow && github.event_name == 'pull_request'
+        env:
+          FALLOW_VERSION: ${{ inputs.fallow-version }}
+          BASE_REF: ${{ github.base_ref }}
+        run: npx -y "fallow@$FALLOW_VERSION" audit --base "origin/$BASE_REF"
+
+  gitleaks:
+    name: Secrets (Gitleaks)
+    if: inputs.gitleaks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The binary (MIT), not gitleaks-action, which needs a paid licence for organisations.
+      - name: Install Gitleaks
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="$(git merge-base "origin/$BASE_REF" HEAD)..HEAD"
+            echo "Scanning the commits of this pull request: $range"
+            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose --log-opts="$range" .
+          else
+            echo "Scanning the full history"
+            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose .
+          fi
+
+  semgrep:
+    name: SAST (Semgrep)
+    if: inputs.semgrep
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Semgrep CE
+        run: pipx install "semgrep==$SEMGREP_VERSION"
+      # Community rulesets from the registry, no login, metrics off.
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          CONFIGS: ${{ inputs.semgrep-configs }}
+          SEVERITY: ${{ inputs.semgrep-severity }}
+          SEMGREP_SEND_METRICS: 'off'
+          SEMGREP_ENABLE_VERSION_CHECK: '0'
+        run: |
+          read -ra configs <<< "$CONFIGS"
+          args=(--metrics=off --error --disable-version-check)
+          for c in "${configs[@]}"; do args+=(--config "$c"); done
+          case "$SEVERITY" in
+            INFO) args+=(--severity INFO --severity WARNING --severity ERROR) ;;
+            WARNING) args+=(--severity WARNING --severity ERROR) ;;
+            ERROR) args+=(--severity ERROR) ;;
+            *) echo "::error::semgrep-severity must be INFO, WARNING or ERROR, not $SEVERITY"; exit 1 ;;
+          esac
+          if [ "$EVENT" = pull_request ]; then
+            args+=(--baseline-commit "$(git merge-base "origin/$BASE_REF" HEAD)")
+            echo "Reporting only findings this pull request adds"
+          fi
+          semgrep scan "${args[@]}" .
+
+  zizmor:
+    name: Workflows (zizmor)
+    if: inputs.zizmor
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install zizmor
+        run: |
+          archive="zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/$archive"
+          echo "$ZIZMOR_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" zizmor
+      # Offline: no token, so the audits that query GitHub are skipped.
+      - name: Audit .github/workflows
+        env:
+          MIN_SEVERITY: ${{ inputs.zizmor-min-severity }}
+        run: |
+          if [ ! -d .github/workflows ]; then
+            echo "No .github/workflows; nothing to audit."
+            exit 0
+          fi
+          "$RUNNER_TEMP/zizmor" --offline --format=github --min-severity "$MIN_SEVERITY" .github/workflows
