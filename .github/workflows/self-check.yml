@@ -28,6 +28,17 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      # The same YAML parser and checksum as protected-files.yml.
+      - name: Install the YAML parser
+        env:
+          YAML_VERSION: 2.9.1
+          YAML_SHA256: 4ef6c54cf559b8a207b7b518378230805a1c84af239b14960e8c67c7d59de5d3
+        run: |
+          archive="$RUNNER_TEMP/yaml-$YAML_VERSION.tgz"
+          curl -fsSL -o "$archive" "https://registry.npmjs.org/yaml/-/yaml-$YAML_VERSION.tgz"
+          echo "$YAML_SHA256  $archive" | sha256sum -c -
+          mkdir -p node_modules/yaml
+          tar -xzf "$archive" -C node_modules/yaml --strip-components=1
       - name: Checker tests
         run: node --test checker/protected-files.test.mjs
       - name: Embedded checker is current
