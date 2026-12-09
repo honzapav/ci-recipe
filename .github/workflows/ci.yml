@@ -6,6 +6,10 @@
 #
 # Runs with a read-only token and no secrets: code from a pull request is
 # untrusted until review. Inputs reach shell steps only through env.
+# Gitleaks and Semgrep fail only on what a change adds: on a pull request its
+# commits, on a push the pushed commits. A scan of the full history and the
+# whole repo is opt-in (full-scan) and only reports.
+#
 # Job names are stable, so they can become required status checks later:
 #   <caller job name> / Build and test
 #   <caller job name> / Secrets (Gitleaks)
@@ -93,11 +97,15 @@ on:
         type: string
         default: 7.0.2009
       gitleaks:
-        description: Scan for secrets with Gitleaks (pull request = its commits, push = full history).
+        description: Scan for secrets with Gitleaks (pull request = its commits, push = the pushed commits).
         type: boolean
         default: true
+      gitleaks-config:
+        description: Path to a Gitleaks config file in the repo. Empty = Gitleaks auto-discovery (.gitleaks.toml at the repo root, otherwise the built-in rules).
+        type: string
+        default: ''
       semgrep:
-        description: Run Semgrep CE (pull request = new findings only, push = whole repo).
+        description: Run Semgrep CE (pull request = findings the PR adds, push = findings the pushed commits add).
         type: boolean
         default: true
       semgrep-configs:
@@ -116,6 +124,10 @@ on:
         description: Lowest zizmor severity that fails the job (informational, low, medium, high).
         type: string
         default: low
+      full-scan:
+        description: Gitleaks over the full history and Semgrep over the whole repo. Reports findings without failing. For a workflow_dispatch or schedule caller, not for push or pull_request.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -294,19 +306,95 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
           echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
-      - name: Scan
+      # Same step in the gitleaks and semgrep jobs; keep both copies identical.
+      # mode: range = commits after base; all = the whole pushed history,
+      # fails on findings (push without a usable base); report = all branches
+      # and the whole repo, never fails (full-scan or an event that is neither
+      # push nor pull_request); none = nothing new to scan.
+      - name: Determine the scan range
+        id: range
         env:
+          FULL_SCAN: ${{ inputs.full-scan }}
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            range="$(git merge-base "origin/$BASE_REF" HEAD)..HEAD"
-            echo "Scanning the commits of this pull request: $range"
-            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose --log-opts="$range" .
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          head="$(git rev-parse HEAD)"
+          mode=range
+          base=''
+          if [ "$FULL_SCAN" = true ]; then
+            mode=report
+            echo "Full scan requested: everything is scanned, findings are reported and do not fail the job"
+          elif [ "$EVENT" = pull_request ]; then
+            base="$(git merge-base "origin/$BASE_REF" HEAD)"
+            echo "Pull request: scanning the commits after $base"
+          elif [ "$EVENT" = push ]; then
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "$zero" ] \
+              && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$BEFORE" HEAD; then
+              base="$BEFORE"
+              echo "Push: scanning the pushed commits after $base"
+            elif [ -n "$DEFAULT_BRANCH" ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ] \
+              && base="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD 2>/dev/null)"; then
+              echo "Push of a new or force-pushed branch: scanning the commits not on $DEFAULT_BRANCH (after $base)"
+            else
+              mode=all
+              base=''
+              echo "::warning::Push without a usable base (new or force-pushed default branch, or a branch unrelated to it): scanning everything"
+            fi
           else
-            echo "Scanning the full history"
-            "$RUNNER_TEMP/gitleaks" git --no-banner --redact --verbose .
+            mode=report
+            echo "::notice::Event $EVENT is neither push nor pull_request: everything is scanned, findings are reported and do not fail the job"
           fi
+          if [ "$mode" = range ] && [ "$base" = "$head" ]; then
+            mode=none
+            echo "::notice::No commits after $base; nothing new to scan"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - name: Scan
+        env:
+          MODE: ${{ steps.range.outputs.mode }}
+          BASE: ${{ steps.range.outputs.base }}
+          CONFIG: ${{ inputs.gitleaks-config }}
+        run: |
+          set -euo pipefail
+          args=(git --no-banner --redact --verbose)
+          if [ -n "$CONFIG" ]; then
+            if [ ! -f "$CONFIG" ]; then
+              echo "::error::gitleaks-config $CONFIG is not a file in the repo"
+              exit 1
+            fi
+            args+=(--config "$CONFIG")
+          fi
+          case "$MODE" in
+            none)
+              exit 0
+              ;;
+            range)
+              "$RUNNER_TEMP/gitleaks" "${args[@]}" --log-opts="$BASE..HEAD" .
+              ;;
+            all)
+              "$RUNNER_TEMP/gitleaks" "${args[@]}" --log-opts=HEAD .
+              ;;
+            report)
+              report="$RUNNER_TEMP/gitleaks-report.json"
+              "$RUNNER_TEMP/gitleaks" "${args[@]}" --exit-code 0 --report-format json --report-path "$report" .
+              count="$(jq length "$report")"
+              echo "### Gitleaks, full history: $count finding(s)" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$count" -gt 0 ]; then
+                echo "::warning::Gitleaks found $count finding(s) in the full history (details in the log). The full scan reports and does not fail."
+              fi
+              ;;
+            *)
+              echo "::error::Unknown scan mode $MODE"
+              exit 1
+              ;;
+          esac
 
   semgrep:
     name: SAST (Semgrep)
@@ -321,18 +409,69 @@ jobs:
           persist-credentials: false
       - name: Install Semgrep CE
         run: pipx install "semgrep==$SEMGREP_VERSION"
+      # Same step in the gitleaks and semgrep jobs; keep both copies identical.
+      # mode: range = commits after base; all = the whole pushed history,
+      # fails on findings (push without a usable base); report = all branches
+      # and the whole repo, never fails (full-scan or an event that is neither
+      # push nor pull_request); none = nothing new to scan.
+      - name: Determine the scan range
+        id: range
+        env:
+          FULL_SCAN: ${{ inputs.full-scan }}
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          zero=0000000000000000000000000000000000000000
+          head="$(git rev-parse HEAD)"
+          mode=range
+          base=''
+          if [ "$FULL_SCAN" = true ]; then
+            mode=report
+            echo "Full scan requested: everything is scanned, findings are reported and do not fail the job"
+          elif [ "$EVENT" = pull_request ]; then
+            base="$(git merge-base "origin/$BASE_REF" HEAD)"
+            echo "Pull request: scanning the commits after $base"
+          elif [ "$EVENT" = push ]; then
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "$zero" ] \
+              && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$BEFORE" HEAD; then
+              base="$BEFORE"
+              echo "Push: scanning the pushed commits after $base"
+            elif [ -n "$DEFAULT_BRANCH" ] && [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ] \
+              && base="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD 2>/dev/null)"; then
+              echo "Push of a new or force-pushed branch: scanning the commits not on $DEFAULT_BRANCH (after $base)"
+            else
+              mode=all
+              base=''
+              echo "::warning::Push without a usable base (new or force-pushed default branch, or a branch unrelated to it): scanning everything"
+            fi
+          else
+            mode=report
+            echo "::notice::Event $EVENT is neither push nor pull_request: everything is scanned, findings are reported and do not fail the job"
+          fi
+          if [ "$mode" = range ] && [ "$base" = "$head" ]; then
+            mode=none
+            echo "::notice::No commits after $base; nothing new to scan"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
       # Community rulesets from the registry, no login, metrics off.
       - name: Scan
         env:
-          EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          MODE: ${{ steps.range.outputs.mode }}
+          BASE: ${{ steps.range.outputs.base }}
           CONFIGS: ${{ inputs.semgrep-configs }}
           SEVERITY: ${{ inputs.semgrep-severity }}
           SEMGREP_SEND_METRICS: 'off'
           SEMGREP_ENABLE_VERSION_CHECK: '0'
         run: |
+          set -euo pipefail
           read -ra configs <<< "$CONFIGS"
-          args=(--metrics=off --error --disable-version-check)
+          args=(--metrics=off --disable-version-check)
           for c in "${configs[@]}"; do args+=(--config "$c"); done
           case "$SEVERITY" in
             INFO) args+=(--severity INFO --severity WARNING --severity ERROR) ;;
@@ -340,11 +479,31 @@ jobs:
             ERROR) args+=(--severity ERROR) ;;
             *) echo "::error::semgrep-severity must be INFO, WARNING or ERROR, not $SEVERITY"; exit 1 ;;
           esac
-          if [ "$EVENT" = pull_request ]; then
-            args+=(--baseline-commit "$(git merge-base "origin/$BASE_REF" HEAD)")
-            echo "Reporting only findings this pull request adds"
-          fi
-          semgrep scan "${args[@]}" .
+          case "$MODE" in
+            none)
+              exit 0
+              ;;
+            range)
+              echo "Reporting only findings added after $BASE"
+              semgrep scan "${args[@]}" --error --baseline-commit "$BASE" .
+              ;;
+            all)
+              semgrep scan "${args[@]}" --error .
+              ;;
+            report)
+              report="$RUNNER_TEMP/semgrep-report.json"
+              semgrep scan "${args[@]}" --json-output="$report" .
+              count="$(jq '.results | length' "$report")"
+              echo "### Semgrep, whole repo: $count finding(s)" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$count" -gt 0 ]; then
+                echo "::warning::Semgrep found $count finding(s) in the whole repo (details in the log). The full scan reports and does not fail."
+              fi
+              ;;
+            *)
+              echo "::error::Unknown scan mode $MODE"
+              exit 1
+              ;;
+          esac
 
   zizmor:
     name: Workflows (zizmor)

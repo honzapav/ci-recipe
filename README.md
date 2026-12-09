@@ -13,8 +13,8 @@ Workflow `ci.yml`:
 | Job (název checku) | Kroky | Kdy |
 |---|---|---|
 | Build and test | instalace (npm nebo pnpm podle lockfilu), Biome (`biome ci`), typecheck, testy, build, Oxlint type-aware (jen když repo má `.oxlintrc.json`), Fallow audit 3.28.0 | push i PR; Fallow jen na PR a padá jen na nálezech, které PR přidá |
-| Secrets (Gitleaks) | Gitleaks 8.30.1 (binárka, ověřený checksum) | PR: commity PR; push: celá historie |
-| SAST (Semgrep) | Semgrep CE 1.188.0, `p/default p/typescript p/secrets`, bez přihlášení, metriky vypnuté, padá od závažnosti ERROR | PR: jen nálezy, které PR přidá; push: celé repo |
+| Secrets (Gitleaks) | Gitleaks 8.30.1 (binárka, ověřený checksum) | PR: commity PR; push: pushnuté commity; úplný sken: celá historie, jen hlásí |
+| SAST (Semgrep) | Semgrep CE 1.188.0, `p/default p/typescript p/secrets`, bez přihlášení, metriky vypnuté, padá od závažnosti ERROR | PR: jen nálezy, které PR přidá; push: jen nálezy, které přidají pushnuté commity; úplný sken: celé repo, jen hlásí |
 | Workflows (zizmor) | zizmor 1.33.1 offline nad `.github/workflows` | push i PR |
 
 Workflow `protected-files.yml`:
@@ -98,10 +98,52 @@ Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secr
 | `fallow`, `fallow-version` | `true`, `3.28.0` | Fallow audit na PR. |
 | `oxlint` | `true` | Oxlint `--type-aware -c .oxlintrc.json`, jen když soubor existuje. Použije oxlint z repa, jinak pinnutou verzi. |
 | `gitleaks`, `semgrep`, `zizmor` | `true` | Bezpečnostní joby. |
+| `gitleaks-config` | prázdné | Cesta ke konfiguraci Gitleaks v repu. Prázdné = Gitleaks si ji najde sám (`.gitleaks.toml` v kořeni repa, jinak vestavěná pravidla). |
 | `semgrep-configs`, `semgrep-severity` | `p/default p/typescript p/secrets`, `ERROR` | Sady pravidel a nejnižší závažnost, která shodí job. |
 | `zizmor-min-severity` | `low` | Nejnižší závažnost zizmoru, která shodí job. |
+| `full-scan` | `false` | Úplný sken: Gitleaks přes celou historii všech větví, Semgrep přes celé repo. Nálezy hlásí, job neshodí. Jen pro samostatné workflow, ne pro push a PR. |
 
 Vstup `protected-files.yml`: `generated-check-command` – příkaz, který skončí 0, když soubory ze seznamu `generated` odpovídají výstupu generátoru (např. `node scripts/ds-drift.mjs --strict`). Běží v checkoutu PR bez instalace závislostí.
+
+### Co Gitleaks a Semgrep skenují
+
+Kontroly padají jen na tom, co změna přidá:
+
+| Událost | Rozsah | Padá na nálezu |
+|---|---|---|
+| PR | commity od rozvětvení se základní větví | ano |
+| push | commity mezi `github.event.before` a pushnutým commitem | ano |
+| push nové větve nebo force-push | commity, které nejsou na výchozí větvi | ano |
+| push nové nebo force-pushnuté výchozí větve, push větve bez společné historie s výchozí | celá historie pushnutého commitu (s varováním) | ano |
+| `full-scan: true` nebo jiná událost než push a PR | celá historie všech větví, celé repo | ne, jen počet nálezů v souhrnu běhu a varování |
+
+Když změna nepřidá žádný commit (nová větev na existujícím commitu), skeny skončí s poznámkou, že není co skenovat.
+
+### Úplný sken
+
+Úplný sken je samostatné workflow v repu aplikace, mimo push a PR, např. `.github/workflows/full-scan.yml`:
+
+```yaml
+name: Full scan
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 5 * * 1'
+
+permissions: {}
+
+jobs:
+  scan:
+    name: Full scan
+    permissions:
+      contents: read
+    uses: honzapav/ci-recipe/.github/workflows/ci.yml@<plný SHA> # v1.2.0
+    with:
+      build-and-test: false
+      zizmor: false
+      full-scan: true
+```
 
 ## Chráněné soubory
 
@@ -133,7 +175,7 @@ Cesty se čtou z `git diff -z`, takže pravidla platí i pro soubory s diakritik
 
 ## Výjimky z nálezů
 
-- Gitleaks: otisk nálezu do `.gitleaksignore` v repu aplikace.
+- Gitleaks: otisk nálezu do `.gitleaksignore` v repu aplikace. Vlastní konfiguraci mimo `.gitleaks.toml` (vstup `gitleaks-config`) přidejte do `approval` v `.github/protected-files.json`; chráněný je jen `.gitleaks.toml`.
 - Semgrep: komentář `nosemgrep: <id pravidla>` na řádku nebo `.semgrepignore`.
 - zizmor: komentář `# zizmor: ignore[<audit>]` nebo `.github/zizmor.yml`.
 
