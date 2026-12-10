@@ -190,6 +190,7 @@ Dependabot je nastavení repa, recept ho nespouští. Šablona `templates/depend
 1. Změna jde přes PR; mergovat smí jen po schválení Honzou.
 2. Po merge Honza vytvoří tag `vX.Y.Z` na merge commitu. Tagy jinak nikdo nevytváří.
 3. Repa přejdou na novou verzi změnou SHA a komentáře `# vX.Y.Z` ve svém workflow. Je to změna workflow, takže potřebuje štítek `human-approved`.
+4. Když se změnila kontrola chráněných souborů (`checker/`), runner AIQ dostane novou kopii přes PR do `ai-queue-runner` (`src/vendor/ci-recipe/`).
 
 Kontrola chráněných souborů je v `checker/protected-files.mjs` a do `protected-files.yml` se vkládá příkazem `node scripts/embed-checker.mjs` (reusable workflow si nemůže stáhnout soubory z privátního repa receptu). CI receptu (`self-check.yml`) hlídá, že vložená kopie odpovídá, spouští testy kontroly, actionlint a vlastní Gitleaks, Semgrep a zizmor.
 
