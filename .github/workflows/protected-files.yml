@@ -107,6 +107,14 @@ jobs:
           // Always under `approval`: .github/workflows/**, .github/actions/**,
           // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
           //
+          // Release pull requests of release-please: a pull request from a head branch
+          // `release-please--*` in the same repository, opened by one of the logins in
+          // `releasePleaseAuthors` (default: github-actions[bot]), passes an `approval`
+          // path without the label when the file only changes its version: one line,
+          // the top-level "version" of a JSON file or `version` under [package] or
+          // [workspace.package] of a TOML file (versionOnly). Any other change of such a
+          // path, and every always-protected path, still needs the label.
+          //
           // A human approves with the pull request label `human-approved`
           // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
           // change: after a push it holds only while the protected fingerprint is the
@@ -116,7 +124,8 @@ jobs:
           // special characters ("\303\251.yml") and such a path would match no rule.
           //
           //   node protected-files.mjs <base-ref>
-          //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
+          //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>,
+          //        HEAD_REF, PR_AUTHOR, HEAD_REPO, REPO (the release pull request exception)
           // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
           // loaded when a YAML file under shrinkOnly changes.
           //
@@ -143,6 +152,11 @@ jobs:
             'zizmor.yml',
           ]);
           const KEYS = ['immutable', 'never', 'approval', 'shrinkOnly', 'generated'];
+          /** Head branch prefix of release-please pull requests. */
+          export const RELEASE_BRANCH_PREFIX = 'release-please--';
+          /** Logins that open release-please pull requests unless the config lists its own. */
+          export const DEFAULT_RELEASE_AUTHORS = Object.freeze(['github-actions[bot]']);
+          const RELEASE_AUTHORS_KEY = 'releasePleaseAuthors';
 
           /** Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. */
           export function globToRegExp(glob) {
@@ -186,8 +200,8 @@ jobs:
               throw new Error(`${CONFIG_PATH} must be a JSON object`);
             }
             for (const key of Object.keys(raw)) {
-              if (!KEYS.includes(key) && !key.startsWith('$')) {
-                throw new Error(`${CONFIG_PATH}: unknown key "${key}" (allowed: ${KEYS.join(', ')})`);
+              if (!KEYS.includes(key) && key !== RELEASE_AUTHORS_KEY && !key.startsWith('$')) {
+                throw new Error(`${CONFIG_PATH}: unknown key "${key}" (allowed: ${[...KEYS, RELEASE_AUTHORS_KEY].join(', ')})`);
               }
             }
             return normalise(raw);
@@ -210,6 +224,11 @@ jobs:
               out[key] = value;
             }
             out.approval = [...ALWAYS_APPROVAL, ...out.approval];
+            const authors = raw[RELEASE_AUTHORS_KEY] ?? DEFAULT_RELEASE_AUTHORS;
+            if (!Array.isArray(authors) || authors.some((v) => typeof v !== 'string' || v.trim() === '')) {
+              throw new Error(`${CONFIG_PATH}: "${RELEASE_AUTHORS_KEY}" must be an array of GitHub logins`);
+            }
+            out[RELEASE_AUTHORS_KEY] = [...authors];
             return out;
           }
 
@@ -332,14 +351,86 @@ jobs:
           }
 
           /**
+           * True when the pull request is a release pull request of release-please: the
+           * head branch starts with `release-please--`, the head is in the same
+           * repository (not a fork) and the author is one of the logins in
+           * `releasePleaseAuthors` (exact match). Any missing value means it is not.
+           */
+          export function isReleasePullRequest({ headRef, author, headRepo, repo }, config) {
+            const given = (v) => typeof v === 'string' && v !== '';
+            if (![headRef, author, headRepo, repo].every(given)) return false;
+            return headRef.startsWith(RELEASE_BRANCH_PREFIX) && headRepo === repo && config[RELEASE_AUTHORS_KEY].includes(author);
+          }
+
+          const VERSION_VALUE = '[0-9A-Za-z.+-]+';
+          const JSON_VERSION_LINE = new RegExp(`^(\\s*"version"\\s*:\\s*")(${VERSION_VALUE})("\\s*,?\\s*)$`);
+          const TOML_VERSION_LINE = new RegExp(`^(\\s*version\\s*=\\s*")(${VERSION_VALUE})("\\s*)$`);
+          const TOML_VERSION_TABLES = ['[package]', '[workspace.package]'];
+          const TOML_MULTILINE_STRING = /"""|'''/;
+
+          /**
+           * { index, value } when `before` and `after` differ in exactly one line and on
+           * that line only the value matched by group 2 of `re` changed; null otherwise.
+           */
+          function changedValue(re, before, after) {
+            const [a, b] = [before.split('\n'), after.split('\n')];
+            if (a.length !== b.length) return null;
+            const changed = a.flatMap((line, i) => (line === b[i] ? [] : [i]));
+            if (changed.length !== 1) return null;
+            const [x, y] = [re.exec(a[changed[0]]), re.exec(b[changed[0]])];
+            if (x === null || y === null || x[1] !== y[1] || x[3] !== y[3] || x[2] === y[2]) return null;
+            return { index: changed[0], value: y[2] };
+          }
+
+          /**
+           * True when the file changes only its version: exactly one line differs and on
+           * it only the version value. JSON (.json): the line sets the top-level
+           * "version" string and the parsed documents are equal apart from it. TOML
+           * (.toml, e.g. Cargo.toml): the line is `version = "..."` in the [package] or
+           * [workspace.package] table; a file with a multi-line string does not pass.
+           * Any other file type, or anything that does not parse, is not version-only.
+           */
+          export function versionOnly(path, { before, after }) {
+            try {
+              if (/\.json$/i.test(path)) {
+                const change = changedValue(JSON_VERSION_LINE, before, after);
+                if (change === null) return false;
+                const [x, y] = [JSON.parse(before), JSON.parse(after)];
+                if (!isObject(x) || !isObject(y)) return false;
+                const { version: was, ...restBefore } = x;
+                const { version: now, ...restAfter } = y;
+                return typeof was === 'string' && now === change.value && was !== now && same(restBefore, restAfter);
+              }
+              if (/\.toml$/i.test(path)) {
+                if (TOML_MULTILINE_STRING.test(before) || TOML_MULTILINE_STRING.test(after)) return false;
+                const change = changedValue(TOML_VERSION_LINE, before, after);
+                if (change === null) return false;
+                const table = before
+                  .split('\n')
+                  .slice(0, change.index)
+                  .findLast((line) => /^\s*\[/.test(line));
+                return table !== undefined && TOML_VERSION_TABLES.includes(table.replace(/#.*$/, '').trim());
+              }
+              return false;
+            } catch {
+              return false;
+            }
+          }
+
+          /**
            * Pure rules. `changes` from parseNameStatus, `config` from parseConfig.
            * `read(path)` returns { before, after } file contents (shrinkOnly only).
            * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
-           * Returns { blocked, approvable, generated }: `blocked` fails always,
-           * `approvable` fails without the label, `generated` lists paths the caller
-           * must verify with the generator check.
+           * `release` is true for a release pull request (isReleasePullRequest): a
+           * modified `approval` path that is not always protected and changes only its
+           * version (versionOnly) then passes without the label; `read` is called for it.
+           * Returns { blocked, approvable, generated, releaseVersions }: `blocked` fails
+           * always, `approvable` fails without the label, `generated` lists paths the
+           * caller must verify with the generator check, `releaseVersions` the paths
+           * that passed as version-only changes of a release pull request.
            */
-          export function evaluate(changes, config, read, yaml) {
+          export function evaluate(changes, config, read, yaml, release = false) {
+            const alwaysApproval = matcher(ALWAYS_APPROVAL);
             const is = Object.fromEntries(
               KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
             );
@@ -347,6 +438,7 @@ jobs:
             const blocked = [];
             const approvable = [];
             const generated = [];
+            const releaseVersions = [];
             for (const { status, path } of changes) {
               const onBase = status !== 'A';
               if (is.never(path) && onBase) {
@@ -357,6 +449,18 @@ jobs:
                 continue;
               }
               if (is.approval(path)) {
+                if (release && status === 'M' && !alwaysApproval(path)) {
+                  let ok = false;
+                  try {
+                    ok = versionOnly(path, read(path));
+                  } catch {
+                    ok = false;
+                  }
+                  if (ok) {
+                    releaseVersions.push(path);
+                    continue;
+                  }
+                }
                 approvable.push({
                   path,
                   message: `${path} (${status}): CI workflows, the protected-files list, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
@@ -400,7 +504,7 @@ jobs:
                 }
               }
             }
-            return { blocked, approvable, generated };
+            return { blocked, approvable, generated, releaseVersions };
           }
 
           /**
@@ -556,7 +660,19 @@ jobs:
 
             const changes = parseNameStatus(diff);
             const yaml = await loadYaml(changes, config);
-            const { blocked, approvable, generated } = evaluate(
+            const pullRequest = {
+              headRef: process.env.HEAD_REF,
+              author: process.env.PR_AUTHOR,
+              headRepo: process.env.HEAD_REPO,
+              repo: process.env.REPO,
+            };
+            const release = isReleasePullRequest(pullRequest, config);
+            if (release) {
+              console.log(
+                `Release pull request of release-please (${pullRequest.headRef} by ${pullRequest.author}): an "approval" path that changes only its version passes without the label.`,
+              );
+            }
+            const { blocked, approvable, generated, releaseVersions } = evaluate(
               changes,
               config,
               (path) => ({
@@ -564,7 +680,11 @@ jobs:
                 after: git(['show', `HEAD:${path}`]),
               }),
               yaml,
+              release,
             );
+            for (const path of releaseVersions) {
+              console.log(`::notice file=${path}::only the version changes in this release pull request; no label needed.`);
+            }
 
             if (generated.length > 0) {
               if (generatedCheck === '') {
@@ -706,6 +826,12 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
           GENERATED_CHECK: ${{ inputs.generated-check-command }}
+          # Identify a release pull request of release-please (head branch,
+          # author, head repository); see the release exception in the checker.
+          HEAD_REF: ${{ github.head_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
           # The label approves the protected part a human saw. After a push
           # (synchronize) it counts only when the revoke job kept it; after a
           # reopen never.
@@ -744,6 +870,14 @@ jobs:
           // Always under `approval`: .github/workflows/**, .github/actions/**,
           // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
           //
+          // Release pull requests of release-please: a pull request from a head branch
+          // `release-please--*` in the same repository, opened by one of the logins in
+          // `releasePleaseAuthors` (default: github-actions[bot]), passes an `approval`
+          // path without the label when the file only changes its version: one line,
+          // the top-level "version" of a JSON file or `version` under [package] or
+          // [workspace.package] of a TOML file (versionOnly). Any other change of such a
+          // path, and every always-protected path, still needs the label.
+          //
           // A human approves with the pull request label `human-approved`
           // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
           // change: after a push it holds only while the protected fingerprint is the
@@ -753,7 +887,8 @@ jobs:
           // special characters ("\303\251.yml") and such a path would match no rule.
           //
           //   node protected-files.mjs <base-ref>
-          //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
+          //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>,
+          //        HEAD_REF, PR_AUTHOR, HEAD_REPO, REPO (the release pull request exception)
           // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
           // loaded when a YAML file under shrinkOnly changes.
           //
@@ -780,6 +915,11 @@ jobs:
             'zizmor.yml',
           ]);
           const KEYS = ['immutable', 'never', 'approval', 'shrinkOnly', 'generated'];
+          /** Head branch prefix of release-please pull requests. */
+          export const RELEASE_BRANCH_PREFIX = 'release-please--';
+          /** Logins that open release-please pull requests unless the config lists its own. */
+          export const DEFAULT_RELEASE_AUTHORS = Object.freeze(['github-actions[bot]']);
+          const RELEASE_AUTHORS_KEY = 'releasePleaseAuthors';
 
           /** Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. */
           export function globToRegExp(glob) {
@@ -823,8 +963,8 @@ jobs:
               throw new Error(`${CONFIG_PATH} must be a JSON object`);
             }
             for (const key of Object.keys(raw)) {
-              if (!KEYS.includes(key) && !key.startsWith('$')) {
-                throw new Error(`${CONFIG_PATH}: unknown key "${key}" (allowed: ${KEYS.join(', ')})`);
+              if (!KEYS.includes(key) && key !== RELEASE_AUTHORS_KEY && !key.startsWith('$')) {
+                throw new Error(`${CONFIG_PATH}: unknown key "${key}" (allowed: ${[...KEYS, RELEASE_AUTHORS_KEY].join(', ')})`);
               }
             }
             return normalise(raw);
@@ -847,6 +987,11 @@ jobs:
               out[key] = value;
             }
             out.approval = [...ALWAYS_APPROVAL, ...out.approval];
+            const authors = raw[RELEASE_AUTHORS_KEY] ?? DEFAULT_RELEASE_AUTHORS;
+            if (!Array.isArray(authors) || authors.some((v) => typeof v !== 'string' || v.trim() === '')) {
+              throw new Error(`${CONFIG_PATH}: "${RELEASE_AUTHORS_KEY}" must be an array of GitHub logins`);
+            }
+            out[RELEASE_AUTHORS_KEY] = [...authors];
             return out;
           }
 
@@ -969,14 +1114,86 @@ jobs:
           }
 
           /**
+           * True when the pull request is a release pull request of release-please: the
+           * head branch starts with `release-please--`, the head is in the same
+           * repository (not a fork) and the author is one of the logins in
+           * `releasePleaseAuthors` (exact match). Any missing value means it is not.
+           */
+          export function isReleasePullRequest({ headRef, author, headRepo, repo }, config) {
+            const given = (v) => typeof v === 'string' && v !== '';
+            if (![headRef, author, headRepo, repo].every(given)) return false;
+            return headRef.startsWith(RELEASE_BRANCH_PREFIX) && headRepo === repo && config[RELEASE_AUTHORS_KEY].includes(author);
+          }
+
+          const VERSION_VALUE = '[0-9A-Za-z.+-]+';
+          const JSON_VERSION_LINE = new RegExp(`^(\\s*"version"\\s*:\\s*")(${VERSION_VALUE})("\\s*,?\\s*)$`);
+          const TOML_VERSION_LINE = new RegExp(`^(\\s*version\\s*=\\s*")(${VERSION_VALUE})("\\s*)$`);
+          const TOML_VERSION_TABLES = ['[package]', '[workspace.package]'];
+          const TOML_MULTILINE_STRING = /"""|'''/;
+
+          /**
+           * { index, value } when `before` and `after` differ in exactly one line and on
+           * that line only the value matched by group 2 of `re` changed; null otherwise.
+           */
+          function changedValue(re, before, after) {
+            const [a, b] = [before.split('\n'), after.split('\n')];
+            if (a.length !== b.length) return null;
+            const changed = a.flatMap((line, i) => (line === b[i] ? [] : [i]));
+            if (changed.length !== 1) return null;
+            const [x, y] = [re.exec(a[changed[0]]), re.exec(b[changed[0]])];
+            if (x === null || y === null || x[1] !== y[1] || x[3] !== y[3] || x[2] === y[2]) return null;
+            return { index: changed[0], value: y[2] };
+          }
+
+          /**
+           * True when the file changes only its version: exactly one line differs and on
+           * it only the version value. JSON (.json): the line sets the top-level
+           * "version" string and the parsed documents are equal apart from it. TOML
+           * (.toml, e.g. Cargo.toml): the line is `version = "..."` in the [package] or
+           * [workspace.package] table; a file with a multi-line string does not pass.
+           * Any other file type, or anything that does not parse, is not version-only.
+           */
+          export function versionOnly(path, { before, after }) {
+            try {
+              if (/\.json$/i.test(path)) {
+                const change = changedValue(JSON_VERSION_LINE, before, after);
+                if (change === null) return false;
+                const [x, y] = [JSON.parse(before), JSON.parse(after)];
+                if (!isObject(x) || !isObject(y)) return false;
+                const { version: was, ...restBefore } = x;
+                const { version: now, ...restAfter } = y;
+                return typeof was === 'string' && now === change.value && was !== now && same(restBefore, restAfter);
+              }
+              if (/\.toml$/i.test(path)) {
+                if (TOML_MULTILINE_STRING.test(before) || TOML_MULTILINE_STRING.test(after)) return false;
+                const change = changedValue(TOML_VERSION_LINE, before, after);
+                if (change === null) return false;
+                const table = before
+                  .split('\n')
+                  .slice(0, change.index)
+                  .findLast((line) => /^\s*\[/.test(line));
+                return table !== undefined && TOML_VERSION_TABLES.includes(table.replace(/#.*$/, '').trim());
+              }
+              return false;
+            } catch {
+              return false;
+            }
+          }
+
+          /**
            * Pure rules. `changes` from parseNameStatus, `config` from parseConfig.
            * `read(path)` returns { before, after } file contents (shrinkOnly only).
            * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
-           * Returns { blocked, approvable, generated }: `blocked` fails always,
-           * `approvable` fails without the label, `generated` lists paths the caller
-           * must verify with the generator check.
+           * `release` is true for a release pull request (isReleasePullRequest): a
+           * modified `approval` path that is not always protected and changes only its
+           * version (versionOnly) then passes without the label; `read` is called for it.
+           * Returns { blocked, approvable, generated, releaseVersions }: `blocked` fails
+           * always, `approvable` fails without the label, `generated` lists paths the
+           * caller must verify with the generator check, `releaseVersions` the paths
+           * that passed as version-only changes of a release pull request.
            */
-          export function evaluate(changes, config, read, yaml) {
+          export function evaluate(changes, config, read, yaml, release = false) {
+            const alwaysApproval = matcher(ALWAYS_APPROVAL);
             const is = Object.fromEntries(
               KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
             );
@@ -984,6 +1201,7 @@ jobs:
             const blocked = [];
             const approvable = [];
             const generated = [];
+            const releaseVersions = [];
             for (const { status, path } of changes) {
               const onBase = status !== 'A';
               if (is.never(path) && onBase) {
@@ -994,6 +1212,18 @@ jobs:
                 continue;
               }
               if (is.approval(path)) {
+                if (release && status === 'M' && !alwaysApproval(path)) {
+                  let ok = false;
+                  try {
+                    ok = versionOnly(path, read(path));
+                  } catch {
+                    ok = false;
+                  }
+                  if (ok) {
+                    releaseVersions.push(path);
+                    continue;
+                  }
+                }
                 approvable.push({
                   path,
                   message: `${path} (${status}): CI workflows, the protected-files list, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
@@ -1037,7 +1267,7 @@ jobs:
                 }
               }
             }
-            return { blocked, approvable, generated };
+            return { blocked, approvable, generated, releaseVersions };
           }
 
           /**
@@ -1193,7 +1423,19 @@ jobs:
 
             const changes = parseNameStatus(diff);
             const yaml = await loadYaml(changes, config);
-            const { blocked, approvable, generated } = evaluate(
+            const pullRequest = {
+              headRef: process.env.HEAD_REF,
+              author: process.env.PR_AUTHOR,
+              headRepo: process.env.HEAD_REPO,
+              repo: process.env.REPO,
+            };
+            const release = isReleasePullRequest(pullRequest, config);
+            if (release) {
+              console.log(
+                `Release pull request of release-please (${pullRequest.headRef} by ${pullRequest.author}): an "approval" path that changes only its version passes without the label.`,
+              );
+            }
+            const { blocked, approvable, generated, releaseVersions } = evaluate(
               changes,
               config,
               (path) => ({
@@ -1201,7 +1443,11 @@ jobs:
                 after: git(['show', `HEAD:${path}`]),
               }),
               yaml,
+              release,
             );
+            for (const path of releaseVersions) {
+              console.log(`::notice file=${path}::only the version changes in this release pull request; no label needed.`);
+            }
 
             if (generated.length > 0) {
               if (generatedCheck === '') {

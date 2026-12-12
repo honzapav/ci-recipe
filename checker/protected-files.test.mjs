@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
   ABSENT,
@@ -11,7 +12,9 @@ import {
   evaluate,
   fingerprint,
   fingerprintAt,
+  isReleasePullRequest,
   sameFingerprint,
+  versionOnly,
   yamlApi,
   globToRegExp,
   onlyRemoves,
@@ -450,3 +453,169 @@ test('the workflow only ever removes the approval label', () => {
   const condition = steps.find((line) => line.includes('HUMAN_APPROVED:'));
   assert.match(condition, /contains\(github\.event\.pull_request\.labels\.\*\.name, 'human-approved'\) && \(/);
 });
+
+// Release pull requests of release-please: version-only changes of "approval" paths.
+
+const tauri = (version, productName = 'App') =>
+  `{\n  "productName": "${productName}",\n  "version": "${version}",\n  "identifier": "com.example.app",\n  "plugins": {\n    "updater": { "version": "2" }\n  }\n}\n`;
+const pkg = (version) => `{\n  "name": "app",\n  "version": "${version}",\n  "scripts": {\n    "build": "vite build"\n  }\n}\n`;
+const cargo = (version, edition = '2021') =>
+  `[package]\nname = "app"\nversion = "${version}"\nedition = "${edition}"\n\n[dependencies]\nserde = { version = "1" }\n`;
+
+test('versionOnly: JSON passes only a changed top-level "version" line', () => {
+  assert.ok(versionOnly('apps/desktop/tauri.conf.json', { before: tauri('1.2.3'), after: tauri('1.3.0') }));
+  assert.ok(versionOnly('package.json', { before: pkg('1.2.3'), after: pkg('1.3.0-rc.1') }));
+  assert.ok(!versionOnly('a.json', { before: tauri('1.2.3'), after: tauri('1.2.3') }), 'nothing changed');
+  assert.ok(!versionOnly('a.json', { before: tauri('1.2.3'), after: tauri('1.3.0', 'Other') }), 'another field too');
+  assert.ok(!versionOnly('a.json', { before: tauri('1'), after: tauri('1').replace('"2" }', '"3" }') }), 'a nested version');
+  assert.ok(
+    !versionOnly('a.json', { before: tauri('1.2.3'), after: tauri('1.3.0').replace('\n}\n', ',\n  "x": 1\n}\n') }),
+    'an added line',
+  );
+  assert.ok(!versionOnly('a.json', { before: tauri('1.2.3'), after: tauri('1.3.0; rm') }), 'not a version value');
+  const duplicate = (first, last) => `{\n  "version": "${first}",\n  "version": "${last}"\n}\n`;
+  assert.ok(!versionOnly('a.json', { before: duplicate('1', '2'), after: duplicate('3', '2') }), 'a shadowed duplicate');
+  assert.ok(versionOnly('a.json', { before: duplicate('1', '2'), after: duplicate('1', '3') }));
+  assert.ok(!versionOnly('a.json', { before: '"1"', after: '"2"' }), 'not an object');
+  assert.ok(!versionOnly('a.json', { before: '{\n  "version": "1",\n', after: '{\n  "version": "2",\n' }), 'invalid JSON');
+});
+
+test('versionOnly: TOML passes only `version` in [package] or [workspace.package]', () => {
+  assert.ok(versionOnly('apps/desktop/Cargo.toml', { before: cargo('1.2.3'), after: cargo('1.3.0') }));
+  const workspace = (v) => `[workspace.package]\nversion = "${v}"\n`;
+  assert.ok(versionOnly('Cargo.toml', { before: workspace('1'), after: workspace('2') }));
+  assert.ok(!versionOnly('Cargo.toml', { before: cargo('1.2.3'), after: cargo('1.3.0', '2024') }), 'another field too');
+  const dependency = cargo('1.2.3').replace('serde = { version = "1" }', '[dependencies.serde]\nversion = "1"');
+  assert.ok(
+    !versionOnly('Cargo.toml', { before: dependency, after: dependency.replace('version = "1"\n', 'version = "2"\n') }),
+    'a dependency version',
+  );
+  const multiline = (v) => `description = """\n[package]\nversion = "${v}"\n"""\n`;
+  assert.ok(!versionOnly('Cargo.toml', { before: multiline('1'), after: multiline('2') }), 'a multi-line string');
+  assert.ok(!versionOnly('Cargo.lock', { before: cargo('1'), after: cargo('2') }), 'not .json or .toml');
+  assert.ok(!versionOnly('version.txt', { before: '1\n', after: '2\n' }));
+});
+
+test('isReleasePullRequest: release-please branch, same repository, listed author', () => {
+  const pr = {
+    headRef: 'release-please--branches--main--components--app',
+    author: 'github-actions[bot]',
+    headRepo: 'honzapav/app',
+    repo: 'honzapav/app',
+  };
+  const config = parseConfig('{}');
+  assert.ok(isReleasePullRequest(pr, config));
+  assert.ok(!isReleasePullRequest({ ...pr, headRef: 'feat/bump' }, config), 'another branch');
+  assert.ok(!isReleasePullRequest({ ...pr, headRef: 'x-release-please--main' }, config));
+  assert.ok(!isReleasePullRequest({ ...pr, author: 'honzapav' }, config), 'an author not listed');
+  assert.ok(!isReleasePullRequest({ ...pr, author: 'GitHub-Actions[bot]' }, config), 'exact login');
+  assert.ok(!isReleasePullRequest({ ...pr, headRepo: 'someone/app' }, config), 'a fork');
+  assert.ok(!isReleasePullRequest({ ...pr, author: undefined }, config));
+  const own = parseConfig('{"releasePleaseAuthors": ["honzapav"]}');
+  assert.ok(isReleasePullRequest({ ...pr, author: 'honzapav' }, own));
+  assert.ok(!isReleasePullRequest(pr, own), 'the list replaces the default');
+  assert.ok(!isReleasePullRequest(pr, parseConfig('{"releasePleaseAuthors": []}')), 'an empty list turns it off');
+  assert.throws(() => parseConfig('{"releasePleaseAuthors": "honzapav"}'), /releasePleaseAuthors/);
+  assert.throws(() => parseConfig('{"releasePleaseAuthors": [""]}'), /releasePleaseAuthors/);
+});
+
+test('evaluate: a release pull request passes version-only approval paths, not always-protected ones', () => {
+  const files = {
+    'apps/desktop/tauri.conf.json': { before: tauri('1.0.0'), after: tauri('1.1.0') },
+    '.github/protected-files.json': { before: pkg('1.0.0'), after: pkg('1.1.0') },
+    'deploy/app.json': { before: tauri('1.0.0'), after: tauri('1.1.0', 'Other') },
+  };
+  const changes = parseNameStatus(
+    'M\tapps/desktop/tauri.conf.json\nM\t.github/protected-files.json\nM\tdeploy/app.json\nA\tdeploy/new.json',
+  );
+  const config = parseConfig('{"approval": ["**/tauri.conf.json", "deploy/**"]}');
+  const release = evaluate(changes, config, (p) => files[p], null, true);
+  assert.deepEqual(release.releaseVersions, ['apps/desktop/tauri.conf.json']);
+  assert.deepEqual(
+    release.approvable.map((f) => f.path),
+    ['.github/protected-files.json', 'deploy/app.json', 'deploy/new.json'],
+  );
+  const other = evaluate(changes, config, (p) => files[p], null, false);
+  assert.deepEqual(other.releaseVersions, []);
+  assert.equal(other.approvable.length, 4);
+});
+
+// The checker as the workflow runs it, in a repository whose pull request
+// branch bumps the version like release-please does.
+const CHECKER = fileURLToPath(new URL('./protected-files.mjs', import.meta.url));
+
+async function withRelease(branch, files, env, body) {
+  await withPullRequest(async ({ dir, git, commit }) => {
+    git('checkout', '-q', 'main');
+    commit('app', {
+      '.github/protected-files.json':
+        '{"approval": ["**/tauri.conf.json", "**/Cargo.toml"], "shrinkOnly": [{"path": "**/package.json", "key": "scripts"}]}\n',
+      'apps/desktop/tauri.conf.json': tauri('1.0.0'),
+      'apps/desktop/Cargo.toml': cargo('1.0.0'),
+      'package.json': pkg('1.0.0'),
+      'CHANGELOG.md': '# Changelog\n',
+      '.release-please-manifest.json': '{".": "1.0.0"}\n',
+    });
+    git('checkout', '-q', '-b', branch);
+    commit('chore: release 1.1.0', {
+      'apps/desktop/tauri.conf.json': tauri('1.1.0'),
+      'apps/desktop/Cargo.toml': cargo('1.1.0'),
+      'package.json': pkg('1.1.0'),
+      'CHANGELOG.md': '# Changelog\n\n## 1.1.0\n',
+      '.release-please-manifest.json': '{".": "1.1.0"}\n',
+      ...files,
+    });
+    const result = spawnSync(process.execPath, [CHECKER, 'main'], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        HUMAN_APPROVED: '0',
+        HEAD_REF: branch,
+        PR_AUTHOR: 'github-actions[bot]',
+        HEAD_REPO: 'honzapav/app',
+        REPO: 'honzapav/app',
+        ...env,
+      },
+    });
+    await body(result);
+  });
+}
+
+const RELEASE_BRANCH = 'release-please--branches--main--components--app';
+
+test('release pull request: only versions in tauri.conf.json, Cargo.toml and package.json pass without the label', () =>
+  withRelease(RELEASE_BRANCH, {}, {}, ({ status, stdout }) => {
+    assert.equal(status, 0, stdout);
+    assert.match(stdout, /::notice file=apps\/desktop\/tauri\.conf\.json::only the version changes/);
+    assert.match(stdout, /::notice file=apps\/desktop\/Cargo\.toml::only the version changes/);
+  }));
+
+test('release pull request: another field of tauri.conf.json still needs the label', () =>
+  withRelease(RELEASE_BRANCH, { 'apps/desktop/tauri.conf.json': tauri('1.1.0', 'Renamed') }, {}, ({ status, stdout }) => {
+    assert.equal(status, 1, stdout);
+    assert.match(stdout, /::error file=apps\/desktop\/tauri\.conf\.json::/);
+    assert.doesNotMatch(stdout, /::error file=apps\/desktop\/Cargo\.toml::/);
+  }));
+
+test('release pull request: a version-only change from another branch or author needs the label', async () => {
+  for (const [branch, env] of [
+    ['feat/bump-version', {}],
+    [RELEASE_BRANCH, { PR_AUTHOR: 'honzapav' }],
+    [RELEASE_BRANCH, { HEAD_REPO: 'someone/app' }],
+    [RELEASE_BRANCH, { PR_AUTHOR: '' }],
+  ]) {
+    await withRelease(branch, {}, env, ({ status, stdout }) => {
+      assert.equal(status, 1, `${branch} ${JSON.stringify(env)}: ${stdout}`);
+      assert.match(stdout, /::error file=apps\/desktop\/tauri\.conf\.json::/);
+    });
+  }
+});
+
+test('release pull request: the label still approves what the exception does not cover', () =>
+  withRelease(
+    RELEASE_BRANCH,
+    { 'apps/desktop/tauri.conf.json': tauri('1.1.0', 'Renamed') },
+    { HUMAN_APPROVED: '1' },
+    ({ status, stdout }) => assert.equal(status, 0, stdout),
+  ));
