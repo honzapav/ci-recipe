@@ -2,6 +2,13 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.3.0
+
+- Schválení `human-approved` se váže na chráněnou část změny (ADR-0010 v `ai-queue-runner`): push štítek odebere, jen když se změní seznam chráněných cest, které PR mění, nebo jejich obsah na společném předkovi se základní větví či na commitu PR. Push mimo chráněné cesty a sloučení základní větve do větve PR štítek nechají. Force-push, neúspěšný nebo nedoběhlý běh na předchozí hlavě a nečitelný seznam chráněných cest štítek odeberou; znovuotevření PR vždy. Popis v README, Schválení a jeho odebrání.
+- Revoke approval běží před Protected files a rozhoduje za oba joby.
+- Volající job musí přidat `actions: read`; bez něj workflow neprojde validací.
+- `checker/protected-files.mjs` exportuje `fingerprint`, `sameFingerprint`, `fingerprintAt` a `approvalCarries`; `scripts/embed-checker.mjs` vkládá kontrolu do obou jobů.
+
 ## v1.2.0
 
 - Gitleaks a Semgrep na push skenují jen pushnuté commity (`github.event.before`..pushnutý commit) a padají jen na nálezech, které přidají. Dřív na push Gitleaks skenoval celou historii a Semgrep celé repo, takže staré nálezy shodily main hned po merge.

@@ -2,12 +2,14 @@
 # edits by hand. The rules are code in this repo (checker/protected-files.mjs,
 # embedded below by scripts/embed-checker.mjs); the list of protected paths is
 # .github/protected-files.json in the calling repo, read from the base branch.
-# A human approves with the label `human-approved`; a push or reopen revokes it.
+# A human approves with the label `human-approved`. The approval is bound to the
+# protected part of the change: a push revokes it only when that part changed,
+# a reopen always.
 #
 # The caller triggers on pull_request with types
 # [opened, synchronize, reopened, labeled, unlabeled] and grants the calling job
-# `contents: read` and `pull-requests: write` (the write is used only by the
-# revoke job). See README.md.
+# `contents: read`, `actions: read` and `pull-requests: write` (the last two are
+# used only by the revoke job). See README.md.
 name: Protected files
 
 on:
@@ -25,12 +27,31 @@ on:
 permissions: {}
 
 jobs:
-  protected-files:
-    name: Protected files
-    if: github.event_name == 'pull_request'
+  # After a push or reopen of an approved pull request this job runs first and
+  # decides whether the approval still holds; Protected files waits for the
+  # answer, so the check and the label cannot disagree. The approval holds only
+  # after a push (synchronize), and only when
+  #   - this workflow passed on the previous head (github.event.before), so the
+  #     approval held there and no earlier push is left unjudged (a cancelled or
+  #     unfinished run does not count), and
+  #   - the protected fingerprint of the previous head and of the new head is the
+  #     same: the same protected paths changed by the pull request, with the same
+  #     content at the merge base with the base branch and at the commit.
+  # Anything else removes the label: a different fingerprint, a previous head
+  # that is not in the repository (force-push), an unreadable list of protected
+  # paths, a failed API call. The job only removes the label, it never adds it.
+  # Removal by GITHUB_TOKEN starts no new run.
+  # The job runs no code of the pull request: it reads git objects and the API.
+  revoke-approval:
+    name: Revoke approval
+    if: github.event_name == 'pull_request' && (github.event.action == 'synchronize' || github.event.action == 'reopened') && contains(github.event.pull_request.labels.*.name, 'human-approved')
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read # the result of this workflow on the previous head
+      pull-requests: write # removes the human-approved label; the only write in the recipe
+    outputs:
+      approval: ${{ steps.decide.outputs.approval }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,8 +61,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           package-manager-cache: false
-      # The YAML parser for shrinkOnly .yaml/.yml files (MIT, no dependencies),
-      # from the npm registry by checksum, not from the pull request's lockfile.
+      # The same YAML parser and checksum as in Protected files.
       - name: Install the YAML parser
         env:
           YAML_VERSION: 2.9.1
@@ -52,13 +72,7 @@ jobs:
           echo "$YAML_SHA256  $archive" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/node_modules/yaml"
           tar -xzf "$archive" -C "$RUNNER_TEMP/node_modules/yaml" --strip-components=1
-      - name: Check protected files against the base
-        env:
-          BASE_REF: ${{ github.base_ref }}
-          GENERATED_CHECK: ${{ inputs.generated-check-command }}
-          # The label approves the commits a human saw. After a push (synchronize) or
-          # a reopen it does not count, and the revoke job removes it.
-          HUMAN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'human-approved') && github.event.action != 'synchronize' && github.event.action != 'reopened' && '1' || '0' }}
+      - name: Write the checker
         run: |
           cat > "$RUNNER_TEMP/protected-files.mjs" <<'CHECKER'
           // Protected files: fails a pull request that changes files nobody edits by hand.
@@ -94,7 +108,9 @@ jobs:
           // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
           //
           // A human approves with the pull request label `human-approved`
-          // (HUMAN_APPROVED=1); a push or reopen revokes it.
+          // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
+          // change: after a push it holds only while the protected fingerprint is the
+          // same (fingerprint, approvalCarries); a reopen revokes it.
           //
           // Paths come from `git diff -z`: without it git quotes a path with non-ASCII or
           // special characters ("\303\251.yml") and such a path would match no rule.
@@ -103,10 +119,18 @@ jobs:
           //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
           // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
           // loaded when a YAML file under shrinkOnly changes.
+          //
+          //   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
+          // Exit: 0 the approval given on <before-sha> holds on <head-sha>, 1 it does not
+          // (the fingerprint differs or cannot be compared).
           import { execFileSync, spawnSync } from 'node:child_process';
           import { pathToFileURL } from 'node:url';
 
           export const APPROVAL_LABEL = 'human-approved';
+          /** Content marker of a protected path that the commit does not have. */
+          export const DELETED = 'deleted';
+          /** Content marker of a protected path that the merge base does not have. */
+          export const ABSENT = 'absent';
           export const CONFIG_PATH = '.github/protected-files.json';
           export const ALWAYS_APPROVAL = Object.freeze([
             '.github/workflows/**',
@@ -379,16 +403,116 @@ jobs:
             return { blocked, approvable, generated };
           }
 
-          function git(args) {
-            return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+          /**
+           * Protected fingerprint of one commit of a pull request: the paths whose change
+           * needs the label (`approvable` of evaluate, so the same rules as the check),
+           * sorted, each with its content on both sides of the change: at the merge
+           * base and at that commit. The base side is part of it because a pull request
+           * that keeps its version of a file the base branch changed meanwhile now
+           * reverts that change, with the same content at the commit. `changes`,
+           * `config`, `read` and `yaml` as in evaluate, for the diff between the merge
+           * base and the commit. `baseBlobOf(path)` and `blobOf(path)` return what
+           * identifies the content at the merge base and at the commit (blob SHA), or
+           * null when the path is not there; they throw when it cannot be determined.
+           */
+          export function fingerprint(changes, config, read, yaml, baseBlobOf, blobOf) {
+            const { approvable } = evaluate(changes, config, read, yaml);
+            return [...new Set(approvable.map(({ path }) => path))]
+              .sort()
+              .map((path) => ({ path, base: baseBlobOf(path) ?? ABSENT, blob: blobOf(path) ?? DELETED }));
+          }
+
+          /**
+           * True when both fingerprints are known and equal: the same protected paths
+           * with the same content at the merge base and at the commit. A caller that could not read one reliably (truncated
+           * file list, unreadable config, missing commit) passes null for it.
+           */
+          export function sameFingerprint(a, b) {
+            if (!Array.isArray(a) || !Array.isArray(b)) return false;
+            const complete = (entries) =>
+              entries.every(({ path, base, blob }) => [path, base, blob].every((v) => typeof v === 'string' && v !== ''));
+            if (!complete(a) || !complete(b)) return false;
+            const key = (entries) => JSON.stringify(entries.map(({ path, base, blob }) => [path, base, blob]));
+            return key(a) === key(b);
+          }
+
+          function git(args, cwd) {
+            return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+          }
+
+          const needsYaml = (changes, config) =>
+            changes.some(
+              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+            );
+
+          /**
+           * Protected fingerprint of `commit` from git objects: its diff against the
+           * merge base with `base`, the config from `base`. Content is the mode and
+           * blob SHA of the path at the merge base and at the commit. Throws when anything cannot be read: the
+           * commit is not in the repository, there is no merge base, the config on the
+           * base is invalid, the yaml package is needed and missing.
+           */
+          export async function fingerprintAt(base, commit, cwd) {
+            const run = (args) => git(args, cwd);
+            if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error(`${commit} is not a commit SHA`);
+            run(['cat-file', '-e', `${commit}^{commit}`]);
+            const mergeBase = run(['merge-base', base, commit]).trim();
+            if (!/^[0-9a-f]{40,64}$/.test(mergeBase)) throw new Error(`no merge base of ${base} and ${commit}`);
+            const blobAt = (rev) => (path) => {
+              const entry = run(['ls-tree', '-z', '--full-tree', rev, '--', path])
+                .split('\0')
+                .find((line) => line.slice(line.indexOf('\t') + 1) === path);
+              if (!entry) return null;
+              const [mode, , sha] = entry.slice(0, entry.indexOf('\t')).split(' ');
+              if (!/^[0-7]{6}$/.test(mode) || !/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`unexpected tree entry of ${path}`);
+              return `${mode} ${sha}`;
+            };
+            const changes = parseNameStatus(run(['diff', '--name-status', '--no-renames', '-z', mergeBase, commit]));
+            const onBase = run(['ls-tree', '-z', '--full-tree', base, '--', CONFIG_PATH]) !== '';
+            const config = parseConfig(onBase ? run(['show', `${base}:${CONFIG_PATH}`]) : null);
+            const yaml = needsYaml(changes, config) ? yamlApi(await import('yaml')) : null;
+            return fingerprint(
+              changes,
+              config,
+              (path) => ({
+                before: run(['show', `${mergeBase}:${path}`]),
+                after: run(['show', `${commit}:${path}`]),
+              }),
+              yaml,
+              blobAt(mergeBase),
+              blobAt(commit),
+            );
+          }
+
+          /**
+           * Whether the approval given on `before` holds on `head`: both are commits of
+           * the pull request against `base` and their protected fingerprints are equal
+           * (the same paths, the same content at each merge base and at each commit).
+           * Anything that prevents the comparison means it does not hold.
+           * Returns { carries, reason }.
+           */
+          export async function approvalCarries(base, before, head, cwd) {
+            let fingerprints;
+            try {
+              fingerprints = [await fingerprintAt(base, before, cwd), await fingerprintAt(base, head, cwd)];
+            } catch (error) {
+              const detail = String(error.message).split('\n')[0];
+              return { carries: false, reason: `the protected part of ${before} and ${head} cannot be compared (${detail})` };
+            }
+            const [was, is] = fingerprints;
+            if (sameFingerprint(was, is)) {
+              const paths = is.map(({ path }) => path).join(', ') || 'no protected path';
+              return { carries: true, reason: `the protected part is the same on ${before} and ${head} (${paths})` };
+            }
+            const blobs = (entries) => new Map(entries.map(({ path, base, blob }) => [path, `${base} -> ${blob}`]));
+            const [old, now] = [blobs(was), blobs(is)];
+            const differing = [...new Set([...old.keys(), ...now.keys()])].filter((path) => old.get(path) !== now.get(path));
+            return { carries: false, reason: `the protected part changed: ${differing.sort().join(', ')}` };
           }
 
           /** Loads the yaml package when a changed path needs it; null otherwise. */
           async function loadYaml(changes, config) {
-            const needed = changes.some(
-              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
-            );
-            if (!needed) return null;
+            if (!needsYaml(changes, config)) return null;
             try {
               return yamlApi(await import('yaml'));
             } catch {
@@ -479,21 +603,656 @@ jobs:
             process.exit(failed === 0 ? 0 : 1);
           }
 
-          if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
-          CHECKER
-          node "$RUNNER_TEMP/protected-files.mjs" "origin/$BASE_REF"
+          async function approvalMain() {
+            const [base, before, head] = process.argv.slice(3);
+            if (!base || !before || !head) {
+              console.error('usage: protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>');
+              process.exit(1);
+            }
+            const { carries, reason } = await approvalCarries(base, before, head);
+            console.log(`Approval ${carries ? 'kept' : 'revoked'}: ${reason}.`);
+            process.exit(carries ? 0 : 1);
+          }
 
-  # A push after approval drops the approval: a human looks at the new commits and
-  # adds the label again. Removal by GITHUB_TOKEN starts no new run.
-  revoke-approval:
-    name: Revoke approval
-    if: github.event_name == 'pull_request' && (github.event.action == 'synchronize' || github.event.action == 'reopened') && contains(github.event.pull_request.labels.*.name, 'human-approved')
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write # removes the human-approved label; the only write in the recipe
-    steps:
-      - name: Remove the human-approved label
+          if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+            await (process.argv[2] === '--approval-carries' ? approvalMain() : main());
+          }
+          CHECKER
+      - name: Keep or remove the human-approved label
+        id: decide
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-        run: gh pr edit "$PR" --repo "$GITHUB_REPOSITORY" --remove-label human-approved
+          ACTION: ${{ github.event.action }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          holds() {
+            if [ "$ACTION" != synchronize ]; then
+              echo "Reopened: the approval does not carry over."
+              return 1
+            fi
+            if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "No previous head to compare with."
+              return 1
+            fi
+            # The fingerprint is read from the head the check will judge.
+            if [ "$(git rev-parse -q --verify 'HEAD^2' || true)" != "$HEAD_SHA" ]; then
+              echo "The checkout is not the merge of $HEAD_SHA."
+              return 1
+            fi
+            local wf runs verdict
+            wf="${WORKFLOW_REF#"$REPO"/}"
+            wf="${wf%%@*}"
+            if ! runs="$(gh api "repos/$REPO/actions/runs?head_sha=$BEFORE&event=pull_request&per_page=100")"; then
+              echo "The runs on $BEFORE cannot be read."
+              return 1
+            fi
+            if ! verdict="$(jq -r --arg repo "$REPO" --arg wf "$wf" --arg branch "$HEAD_REF" '
+              if .total_count > (.workflow_runs | length) then "no" else
+                [.workflow_runs[] | select(.path == $wf and .head_branch == $branch and .head_repository.full_name == $repo)]
+                | max_by(.id)
+                | if . != null and .status == "completed" and .conclusion == "success" then "ok" else "no" end
+              end' <<< "$runs")" || [ "$verdict" != ok ]; then
+              echo "The latest run of $wf on the previous head $BEFORE did not pass, so the approval did not hold there or was not judged."
+              return 1
+            fi
+            # Only the checker's explicit answer keeps the approval, not a bare exit code.
+            verdict="$(node "$RUNNER_TEMP/protected-files.mjs" --approval-carries "origin/$BASE_REF" "$BEFORE" "$HEAD_SHA")" || true
+            echo "$verdict"
+            [[ "$verdict" == "Approval kept: "* ]]
+          }
+          if holds; then
+            echo "approval=kept" >> "$GITHUB_OUTPUT"
+          else
+            gh pr edit "$PR" --repo "$REPO" --remove-label human-approved
+          fi
+
+  protected-files:
+    name: Protected files
+    needs: revoke-approval
+    # Runs also when the revoke job was skipped or failed (then nothing is approved after a push).
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+      # The YAML parser for shrinkOnly .yaml/.yml files (MIT, no dependencies),
+      # from the npm registry by checksum, not from the pull request's lockfile.
+      - name: Install the YAML parser
+        env:
+          YAML_VERSION: 2.9.1
+          YAML_SHA256: 4ef6c54cf559b8a207b7b518378230805a1c84af239b14960e8c67c7d59de5d3
+        run: |
+          archive="$RUNNER_TEMP/yaml-$YAML_VERSION.tgz"
+          curl -fsSL -o "$archive" "https://registry.npmjs.org/yaml/-/yaml-$YAML_VERSION.tgz"
+          echo "$YAML_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/node_modules/yaml"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/node_modules/yaml" --strip-components=1
+      - name: Check protected files against the base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          GENERATED_CHECK: ${{ inputs.generated-check-command }}
+          # The label approves the protected part a human saw. After a push
+          # (synchronize) it counts only when the revoke job kept it; after a
+          # reopen never.
+          HUMAN_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'human-approved') && ((github.event.action != 'synchronize' && github.event.action != 'reopened') || needs.revoke-approval.outputs.approval == 'kept') && '1' || '0' }}
+        run: |
+          cat > "$RUNNER_TEMP/protected-files.mjs" <<'CHECKER'
+          // Protected files: fails a pull request that changes files nobody edits by hand.
+          //
+          // The code lives in the recipe repo and is embedded into
+          // .github/workflows/protected-files.yml (scripts/embed-checker.mjs), so a pull
+          // request in an app repo cannot change the check it is judged by. The list of
+          // protected paths lives in the app repo at .github/protected-files.json and is
+          // read from the BASE branch, so a pull request cannot loosen it either.
+          //
+          // Rules per glob list in .github/protected-files.json:
+          //   immutable   file already on the base is never modified, deleted or renamed;
+          //               adding a new one is fine (migrations). Label approves.
+          //   never       file already on the base is never modified, deleted or renamed
+          //               in a pull request. Label does not help.
+          //   approval    any change, including adding a file, needs the label.
+          //   shrinkOnly  JSON or YAML file may only lose entries (waivers); anything else
+          //               needs the label. An entry is a glob (the whole document) or
+          //               { "path": <glob>, "key": <top-level key> }: only that key may
+          //               only lose entries and the rest of the file changes freely.
+          //               Files ending in .yaml or .yml are parsed as YAML (yaml package,
+          //               installed by the workflow) with merge keys resolved; comments,
+          //               blank lines, anchors and layout therefore cannot hide a new
+          //               entry, and a duplicate key counts as a change. With a key, a
+          //               top-level merge key (<<) or alias on either side, or a document
+          //               that is not a mapping, counts as a change. Only a modification
+          //               (git status M) can pass; a type change (T, e.g. file to
+          //               symlink) always needs the label.
+          //   generated   a copy produced by a generator: deleting or renaming is blocked;
+          //               adding or modifying passes only when the generator check
+          //               command (workflow input) succeeds.
+          // Always under `approval`: .github/workflows/**, .github/actions/**,
+          // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
+          //
+          // A human approves with the pull request label `human-approved`
+          // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
+          // change: after a push it holds only while the protected fingerprint is the
+          // same (fingerprint, approvalCarries); a reopen revokes it.
+          //
+          // Paths come from `git diff -z`: without it git quotes a path with non-ASCII or
+          // special characters ("\303\251.yml") and such a path would match no rule.
+          //
+          //   node protected-files.mjs <base-ref>
+          //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
+          // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
+          // loaded when a YAML file under shrinkOnly changes.
+          //
+          //   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
+          // Exit: 0 the approval given on <before-sha> holds on <head-sha>, 1 it does not
+          // (the fingerprint differs or cannot be compared).
+          import { execFileSync, spawnSync } from 'node:child_process';
+          import { pathToFileURL } from 'node:url';
+
+          export const APPROVAL_LABEL = 'human-approved';
+          /** Content marker of a protected path that the commit does not have. */
+          export const DELETED = 'deleted';
+          /** Content marker of a protected path that the merge base does not have. */
+          export const ABSENT = 'absent';
+          export const CONFIG_PATH = '.github/protected-files.json';
+          export const ALWAYS_APPROVAL = Object.freeze([
+            '.github/workflows/**',
+            '.github/actions/**',
+            CONFIG_PATH,
+            '.gitleaks.toml',
+            '.gitleaksignore',
+            '.semgrepignore',
+            '.github/zizmor.yml',
+            'zizmor.yml',
+          ]);
+          const KEYS = ['immutable', 'never', 'approval', 'shrinkOnly', 'generated'];
+
+          /** Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. */
+          export function globToRegExp(glob) {
+            let re = '';
+            for (let i = 0; i < glob.length; i++) {
+              const c = glob[i];
+              if (c === '*') {
+                if (glob[i + 1] === '*') {
+                  i++;
+                  if (glob[i + 1] === '/') {
+                    i++;
+                    re += '(?:.*/)?';
+                  } else {
+                    re += '.*';
+                  }
+                } else {
+                  re += '[^/]*';
+                }
+              } else if (c === '?') {
+                re += '[^/]';
+              } else {
+                re += c.replace(/[.+^$()|[\]\\{}]/g, '\\$&');
+              }
+            }
+            return new RegExp(`^${re}$`);
+          }
+
+          const matcher = (globs) => {
+            const res = globs.map(globToRegExp);
+            return (path) => res.some((re) => re.test(path));
+          };
+
+          /** True for paths parsed as YAML under shrinkOnly. */
+          export const isYamlPath = (path) => /\.ya?ml$/i.test(path);
+
+          /** Validates the parsed config; returns it normalised or throws. */
+          export function parseConfig(text) {
+            if (text === null || text === undefined || text.trim() === '') return normalise({});
+            const raw = JSON.parse(text);
+            if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+              throw new Error(`${CONFIG_PATH} must be a JSON object`);
+            }
+            for (const key of Object.keys(raw)) {
+              if (!KEYS.includes(key) && !key.startsWith('$')) {
+                throw new Error(`${CONFIG_PATH}: unknown key "${key}" (allowed: ${KEYS.join(', ')})`);
+              }
+            }
+            return normalise(raw);
+          }
+
+          function normalise(raw) {
+            const out = {};
+            for (const key of KEYS) {
+              const value = raw[key] ?? [];
+              if (key === 'shrinkOnly') {
+                if (!Array.isArray(value)) {
+                  throw new Error(`${CONFIG_PATH}: "shrinkOnly" must be an array`);
+                }
+                out.shrinkOnly = value.map(shrinkEntry);
+                continue;
+              }
+              if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+                throw new Error(`${CONFIG_PATH}: "${key}" must be an array of glob strings`);
+              }
+              out[key] = value;
+            }
+            out.approval = [...ALWAYS_APPROVAL, ...out.approval];
+            return out;
+          }
+
+          /** shrinkOnly entry: a glob string or { path, key }; returns { path, key|null }. */
+          function shrinkEntry(entry) {
+            if (typeof entry === 'string') return { path: entry, key: null };
+            const ok =
+              typeof entry === 'object' &&
+              entry !== null &&
+              !Array.isArray(entry) &&
+              typeof entry.path === 'string' &&
+              typeof entry.key === 'string' &&
+              entry.key !== '' &&
+              Object.keys(entry).every((k) => k === 'path' || k === 'key');
+            if (!ok) {
+              throw new Error(
+                `${CONFIG_PATH}: a "shrinkOnly" entry is a glob string or {"path": <glob>, "key": <top-level key>}`,
+              );
+            }
+            return { path: entry.path, key: entry.key };
+          }
+
+          /**
+           * `git diff --name-status --no-renames` output to { status, path }. With -z
+           * (what main runs) fields are NUL-separated: status, path, status, path, ...
+           * Without NULs the text is read as tab-separated lines (tests).
+           */
+          export function parseNameStatus(text) {
+            if (text.includes('\0')) {
+              const fields = text.split('\0');
+              if (fields.at(-1) === '') fields.pop();
+              const changes = [];
+              for (let i = 0; i + 1 < fields.length; i += 2) {
+                changes.push({ status: fields[i].slice(0, 1), path: fields[i + 1] });
+              }
+              return changes;
+            }
+            return text
+              .split('\n')
+              .filter((line) => line !== '')
+              .map((line) => {
+                const [status = '', path = ''] = line.split('\t');
+                return { status: status.slice(0, 1), path };
+              });
+          }
+
+          const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+          const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+          /** True when `after` arises from `before` only by removing keys or array items. */
+          export function onlyRemoves(before, after) {
+            if (Array.isArray(before) && Array.isArray(after)) {
+              const left = [...before];
+              return after.every((item) => {
+                const index = left.findIndex((candidate) => same(candidate, item));
+                if (index === -1) return false;
+                left.splice(index, 1);
+                return true;
+              });
+            }
+            if (isObject(before) && isObject(after)) {
+              return Object.entries(after).every(
+                ([key, value]) => Object.hasOwn(before, key) && onlyRemoves(before[key], value),
+              );
+            }
+            return same(before, after);
+          }
+
+          /**
+           * YAML helpers from the yaml package module: `parse` resolves merge keys
+           * (`<<: *anchor`), `indirect` tells whether the top-level mapping uses a merge
+           * key or an alias (or the document itself is an alias), which a key-scoped
+           * rule does not accept. Both throw on invalid YAML or a duplicate key.
+           */
+          export function yamlApi(mod) {
+            const document = (text, options) => {
+              const doc = mod.parseDocument(text, options);
+              if (doc.errors.length > 0) throw doc.errors[0];
+              return doc;
+            };
+            return {
+              parse: (text) => document(text, { merge: true }).toJS(),
+              indirect: (text) => {
+                const root = document(text).contents;
+                if (mod.isAlias(root)) return true;
+                if (!mod.isMap(root)) return false;
+                return root.items.some(
+                  (pair) =>
+                    mod.isAlias(pair.key) ||
+                    mod.isAlias(pair.value) ||
+                    (mod.isScalar(pair.key) && pair.key.value === '<<'),
+                );
+              },
+            };
+          }
+
+          /**
+           * True when the shrinkOnly file only lost entries: the whole document, or only
+           * the top-level `key` when the entry names one (the rest may change). JSON
+           * unless the path ends in .yaml/.yml, which `yaml` (from yamlApi) reads.
+           * Anything that does not parse counts as a change; with a key, so does a
+           * document that is not a mapping or a YAML document with a top-level merge
+           * key or alias.
+           */
+          export function shrinksOnly(path, key, { before, after }, yaml) {
+            try {
+              let parse = (text) => JSON.parse(text);
+              if (isYamlPath(path)) {
+                if (!yaml) throw new Error('no YAML parser');
+                if (key !== null && (yaml.indirect(before) || yaml.indirect(after))) return false;
+                parse = yaml.parse;
+              }
+              const docs = [parse(before), parse(after)];
+              if (key === null) return onlyRemoves(docs[0], docs[1]);
+              if (!docs.every(isObject)) return false;
+              return onlyRemoves(docs[0][key] ?? {}, docs[1][key] ?? {});
+            } catch {
+              return false;
+            }
+          }
+
+          /**
+           * Pure rules. `changes` from parseNameStatus, `config` from parseConfig.
+           * `read(path)` returns { before, after } file contents (shrinkOnly only).
+           * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
+           * Returns { blocked, approvable, generated }: `blocked` fails always,
+           * `approvable` fails without the label, `generated` lists paths the caller
+           * must verify with the generator check.
+           */
+          export function evaluate(changes, config, read, yaml) {
+            const is = Object.fromEntries(
+              KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
+            );
+            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ re: globToRegExp(path), key }));
+            const blocked = [];
+            const approvable = [];
+            const generated = [];
+            for (const { status, path } of changes) {
+              const onBase = status !== 'A';
+              if (is.never(path) && onBase) {
+                blocked.push({
+                  path,
+                  message: `${path} (${status}): this file is never edited in a pull request. Revert the change; if the file is wrong, say so in the issue and leave it to the maintainer.`,
+                });
+                continue;
+              }
+              if (is.approval(path)) {
+                approvable.push({
+                  path,
+                  message: `${path} (${status}): CI workflows, the protected-files list, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
+                });
+                continue;
+              }
+              if (is.generated(path)) {
+                if (status === 'D') {
+                  blocked.push({
+                    path,
+                    message: `${path} (${status}): a generated copy stays in place. Revert the deletion; regenerate it instead.`,
+                  });
+                } else {
+                  generated.push(path);
+                }
+                continue;
+              }
+              if (is.immutable(path) && onBase) {
+                approvable.push({
+                  path,
+                  message: `${path} (${status}): a file already on the base is never edited, renamed or deleted (a migration is append-only). Revert it and add a new file instead. Only a migration that never reached production may change, and a human decides that.`,
+                });
+                continue;
+              }
+              const rules = shrinkRules.filter(({ re }) => re.test(path));
+              if (rules.length > 0) {
+                let ok = false;
+                if (status === 'M') {
+                  try {
+                    const contents = read(path);
+                    ok = rules.every(({ key }) => shrinksOnly(path, key, contents, yaml));
+                  } catch {
+                    ok = false;
+                  }
+                }
+                if (!ok) {
+                  approvable.push({
+                    path,
+                    message: `${path} (${status}): entries here may only be removed without a human. Adding or changing one is a human's decision: revert it and fix the finding instead.`,
+                  });
+                }
+              }
+            }
+            return { blocked, approvable, generated };
+          }
+
+          /**
+           * Protected fingerprint of one commit of a pull request: the paths whose change
+           * needs the label (`approvable` of evaluate, so the same rules as the check),
+           * sorted, each with its content on both sides of the change: at the merge
+           * base and at that commit. The base side is part of it because a pull request
+           * that keeps its version of a file the base branch changed meanwhile now
+           * reverts that change, with the same content at the commit. `changes`,
+           * `config`, `read` and `yaml` as in evaluate, for the diff between the merge
+           * base and the commit. `baseBlobOf(path)` and `blobOf(path)` return what
+           * identifies the content at the merge base and at the commit (blob SHA), or
+           * null when the path is not there; they throw when it cannot be determined.
+           */
+          export function fingerprint(changes, config, read, yaml, baseBlobOf, blobOf) {
+            const { approvable } = evaluate(changes, config, read, yaml);
+            return [...new Set(approvable.map(({ path }) => path))]
+              .sort()
+              .map((path) => ({ path, base: baseBlobOf(path) ?? ABSENT, blob: blobOf(path) ?? DELETED }));
+          }
+
+          /**
+           * True when both fingerprints are known and equal: the same protected paths
+           * with the same content at the merge base and at the commit. A caller that could not read one reliably (truncated
+           * file list, unreadable config, missing commit) passes null for it.
+           */
+          export function sameFingerprint(a, b) {
+            if (!Array.isArray(a) || !Array.isArray(b)) return false;
+            const complete = (entries) =>
+              entries.every(({ path, base, blob }) => [path, base, blob].every((v) => typeof v === 'string' && v !== ''));
+            if (!complete(a) || !complete(b)) return false;
+            const key = (entries) => JSON.stringify(entries.map(({ path, base, blob }) => [path, base, blob]));
+            return key(a) === key(b);
+          }
+
+          function git(args, cwd) {
+            return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+          }
+
+          const needsYaml = (changes, config) =>
+            changes.some(
+              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+            );
+
+          /**
+           * Protected fingerprint of `commit` from git objects: its diff against the
+           * merge base with `base`, the config from `base`. Content is the mode and
+           * blob SHA of the path at the merge base and at the commit. Throws when anything cannot be read: the
+           * commit is not in the repository, there is no merge base, the config on the
+           * base is invalid, the yaml package is needed and missing.
+           */
+          export async function fingerprintAt(base, commit, cwd) {
+            const run = (args) => git(args, cwd);
+            if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error(`${commit} is not a commit SHA`);
+            run(['cat-file', '-e', `${commit}^{commit}`]);
+            const mergeBase = run(['merge-base', base, commit]).trim();
+            if (!/^[0-9a-f]{40,64}$/.test(mergeBase)) throw new Error(`no merge base of ${base} and ${commit}`);
+            const blobAt = (rev) => (path) => {
+              const entry = run(['ls-tree', '-z', '--full-tree', rev, '--', path])
+                .split('\0')
+                .find((line) => line.slice(line.indexOf('\t') + 1) === path);
+              if (!entry) return null;
+              const [mode, , sha] = entry.slice(0, entry.indexOf('\t')).split(' ');
+              if (!/^[0-7]{6}$/.test(mode) || !/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`unexpected tree entry of ${path}`);
+              return `${mode} ${sha}`;
+            };
+            const changes = parseNameStatus(run(['diff', '--name-status', '--no-renames', '-z', mergeBase, commit]));
+            const onBase = run(['ls-tree', '-z', '--full-tree', base, '--', CONFIG_PATH]) !== '';
+            const config = parseConfig(onBase ? run(['show', `${base}:${CONFIG_PATH}`]) : null);
+            const yaml = needsYaml(changes, config) ? yamlApi(await import('yaml')) : null;
+            return fingerprint(
+              changes,
+              config,
+              (path) => ({
+                before: run(['show', `${mergeBase}:${path}`]),
+                after: run(['show', `${commit}:${path}`]),
+              }),
+              yaml,
+              blobAt(mergeBase),
+              blobAt(commit),
+            );
+          }
+
+          /**
+           * Whether the approval given on `before` holds on `head`: both are commits of
+           * the pull request against `base` and their protected fingerprints are equal
+           * (the same paths, the same content at each merge base and at each commit).
+           * Anything that prevents the comparison means it does not hold.
+           * Returns { carries, reason }.
+           */
+          export async function approvalCarries(base, before, head, cwd) {
+            let fingerprints;
+            try {
+              fingerprints = [await fingerprintAt(base, before, cwd), await fingerprintAt(base, head, cwd)];
+            } catch (error) {
+              const detail = String(error.message).split('\n')[0];
+              return { carries: false, reason: `the protected part of ${before} and ${head} cannot be compared (${detail})` };
+            }
+            const [was, is] = fingerprints;
+            if (sameFingerprint(was, is)) {
+              const paths = is.map(({ path }) => path).join(', ') || 'no protected path';
+              return { carries: true, reason: `the protected part is the same on ${before} and ${head} (${paths})` };
+            }
+            const blobs = (entries) => new Map(entries.map(({ path, base, blob }) => [path, `${base} -> ${blob}`]));
+            const [old, now] = [blobs(was), blobs(is)];
+            const differing = [...new Set([...old.keys(), ...now.keys()])].filter((path) => old.get(path) !== now.get(path));
+            return { carries: false, reason: `the protected part changed: ${differing.sort().join(', ')}` };
+          }
+
+          /** Loads the yaml package when a changed path needs it; null otherwise. */
+          async function loadYaml(changes, config) {
+            if (!needsYaml(changes, config)) return null;
+            try {
+              return yamlApi(await import('yaml'));
+            } catch {
+              console.error('::error::Protected files: a YAML file under shrinkOnly changed, but the yaml package is not installed.');
+              process.exit(2);
+            }
+          }
+
+          async function main() {
+            const base = process.argv[2];
+            if (!base) {
+              console.error('usage: protected-files.mjs <base-ref>');
+              process.exit(2);
+            }
+            const approved = process.env.HUMAN_APPROVED === '1';
+            const generatedCheck = (process.env.GENERATED_CHECK ?? '').trim();
+
+            let mergeBase;
+            let diff;
+            try {
+              mergeBase = git(['merge-base', base, 'HEAD']).trim();
+              diff = git(['diff', '--name-status', '--no-renames', '-z', `${mergeBase}`, 'HEAD']);
+            } catch {
+              console.error(`::error::Protected files: git could not diff against ${base} (fetch-depth: 0?).`);
+              process.exit(2);
+            }
+
+            let configText = null;
+            try {
+              configText = git(['show', `${base}:${CONFIG_PATH}`]);
+            } catch {
+              console.log(`::notice::${CONFIG_PATH} is not on the base branch; only the always-protected paths apply.`);
+            }
+            let config;
+            try {
+              config = parseConfig(configText);
+            } catch (error) {
+              console.error(`::error file=${CONFIG_PATH}::invalid on the base branch: ${error.message}`);
+              process.exit(2);
+            }
+
+            const changes = parseNameStatus(diff);
+            const yaml = await loadYaml(changes, config);
+            const { blocked, approvable, generated } = evaluate(
+              changes,
+              config,
+              (path) => ({
+                before: git(['show', `${mergeBase}:${path}`]),
+                after: git(['show', `HEAD:${path}`]),
+              }),
+              yaml,
+            );
+
+            if (generated.length > 0) {
+              if (generatedCheck === '') {
+                for (const path of generated) {
+                  blocked.push({
+                    path,
+                    message: `${path}: listed under "generated", but the caller sets no generated-check-command, so the copy cannot be verified.`,
+                  });
+                }
+              } else {
+                console.log(`Generated copies changed (${generated.join(', ')}); running the generator check.`);
+                const run = spawnSync('bash', ['-c', generatedCheck], { stdio: 'inherit' });
+                if (run.status !== 0) {
+                  for (const path of generated) {
+                    blocked.push({
+                      path,
+                      message: `${path}: changed, but it does not match the generator output. It is a copy and is not edited by hand: revert the edit, or regenerate it and commit the result.`,
+                    });
+                  }
+                }
+              }
+            }
+
+            for (const { path, message } of blocked) console.log(`::error file=${path}::${message}`);
+            for (const { path, message } of approvable) {
+              if (approved) {
+                console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
+              } else {
+                console.log(
+                  `::error file=${path}::${message} If a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+                );
+              }
+            }
+            const failed = blocked.length + (approved ? 0 : approvable.length);
+            if (failed === 0) console.log(`Protected files: nothing blocked against ${base}.`);
+            process.exit(failed === 0 ? 0 : 1);
+          }
+
+          async function approvalMain() {
+            const [base, before, head] = process.argv.slice(3);
+            if (!base || !before || !head) {
+              console.error('usage: protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>');
+              process.exit(1);
+            }
+            const { carries, reason } = await approvalCarries(base, before, head);
+            console.log(`Approval ${carries ? 'kept' : 'revoked'}: ${reason}.`);
+            process.exit(carries ? 0 : 1);
+          }
+
+          if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+            await (process.argv[2] === '--approval-carries' ? approvalMain() : main());
+          }
+          CHECKER
+          node "$RUNNER_TEMP/protected-files.mjs" "origin/$BASE_REF"
