@@ -2,6 +2,12 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.4.0
+
+- Release PR z release-please (větev `release-please--*` ve stejném repu, autor z `releasePleaseAuthors`, výchozí `github-actions[bot]`) projde Protected files bez štítku `human-approved`, když soubory pod `approval` mění jen verzi (`version` nejvyšší úrovně v JSON, `version` v `[package]` nebo `[workspace.package]` v TOML). Popis v README, Release PR z release-please.
+- Nový klíč `releasePleaseAuthors` v `.github/protected-files.json`.
+- `checker/protected-files.mjs` exportuje `isReleasePullRequest` a `versionOnly`; `evaluate` přijímá příznak release PR a vrací `releaseVersions`. Otisk chráněné části (`fingerprint`) se nemění.
+
 ## v1.3.0
 
 - Schválení `human-approved` se váže na chráněnou část změny (ADR-0010 v `ai-queue-runner`): push štítek odebere, jen když se změní seznam chráněných cest, které PR mění, nebo jejich obsah na společném předkovi se základní větví či na commitu PR. Push mimo chráněné cesty a sloučení základní větve do větve PR štítek nechají. Force-push, neúspěšný nebo nedoběhlý běh na předchozí hlavě a nečitelný seznam chráněných cest štítek odeberou; znovuotevření PR vždy. Popis v README, Schválení a jeho odebrání.

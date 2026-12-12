@@ -172,6 +172,26 @@ Vždy chráněné (`approval`), i bez souboru se seznamem: `.github/workflows/**
 
 Cesty se čtou z `git diff -z`, takže pravidla platí i pro soubory s diakritikou nebo uvozovkami v názvu.
 
+### Release PR z release-please
+
+Release PR projde bez štítku `human-approved`, když platí všechno:
+
+- head větev začíná `release-please--` a je ve stejném repu (ne fork),
+- autor PR je jeden z loginů v `releasePleaseAuthors` (přesná shoda),
+- každý změněný soubor pod `approval` mění jen verzi: liší se právě jeden řádek a na něm jen hodnota verze. V JSON (`.json`) je to `"version"` nejvyšší úrovně a zbytek dokumentu po rozboru zůstává stejný; v TOML (`.toml`, např. `Cargo.toml`) řádek `version = "…"` v tabulce `[package]` nebo `[workspace.package]`. Hodnota smí obsahovat jen písmena, číslice a `.+-`.
+
+Jiná změna chráněného souboru v release PR, přidání nebo smazání souboru a změna vždy chráněné cesty dál potřebují štítek. Soubory mimo `approval` (CHANGELOG, manifest release-please) se posuzují jako v jakémkoli jiném PR.
+
+Výchozí autor je `github-actions[bot]`, tedy release-please spuštěný s `GITHUB_TOKEN`. Repo, kde release-please běží s tokenem osoby (PAT), uvede v `.github/protected-files.json` login vlastníka tokenu:
+
+```json
+{
+  "releasePleaseAuthors": ["honzapav"]
+}
+```
+
+Seznam nahrazuje výchozí hodnotu; prázdný seznam výjimku vypne. Login z PAT používají i jiné nástroje stejného účtu, takže výjimku pod ním dostane každé PR z větve `release-please--*`, které mění jen verze.
+
 ### Schválení a jeho odebrání
 
 Štítek `human-approved` dává jen člověk, který změnu viděl. Schválení platí pro chráněnou část změny: seznam chráněných cest, které PR mění, a u každé obsah na obou stranách změny – na společném předkovi se základní větví (nebo že tam soubor není) a na commitu PR (blob a mód souboru; smazaný soubor jako smazaný). Cestu PR mění, když se liší mezi commitem a jeho společným předkem se základní větví; přejmenování se počítá na staré i nové cestě. Soubor ze `shrinkOnly` do chráněné části patří, jen když z něj položky nejen ubývají.
