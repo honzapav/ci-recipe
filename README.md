@@ -22,7 +22,7 @@ Workflow `protected-files.yml`:
 | Job | Co dělá |
 |---|---|
 | Protected files | Shodí PR, který mění chráněné soubory (viz níž). Pravidla jsou kód v tomhle repu, seznam cest je v repu aplikace a čte se ze základní větve. |
-| Revoke approval | Po pushi nebo znovuotevření PR odebere štítek `human-approved`. Jediný job s `pull-requests: write`. |
+| Revoke approval | Po pushi odebere štítek `human-approved`, když se změnila chráněná část změny; po znovuotevření PR vždy (viz Schválení a jeho odebrání). Běží před Protected files. Jediný job s `pull-requests: write`. |
 
 ## Jak repo recept volá
 
@@ -73,8 +73,9 @@ jobs:
     name: Guard
     permissions:
       contents: read
+      actions: read # jen job Revoke approval: běh workflow na předchozí hlavě PR
       pull-requests: write # jen job Revoke approval
-    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@<plný SHA> # v1.0.0
+    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@<plný SHA> # v1.3.0
 ```
 
 Chráněné soubory jsou ve vlastním workflow, aby změna štítku nespouštěla celý build.
@@ -169,9 +170,29 @@ Seznam cest je v repu aplikace v `.github/protected-files.json`; kontrola ho čt
 
 Vždy chráněné (`approval`), i bez souboru se seznamem: `.github/workflows/**`, `.github/actions/**`, `.github/protected-files.json`, `.gitleaks.toml`, `.gitleaksignore`, `.semgrepignore`, `.github/zizmor.yml`, `zizmor.yml`.
 
-Štítek dává jen člověk, který změnu viděl. Push nebo znovuotevření PR štítek odebere.
-
 Cesty se čtou z `git diff -z`, takže pravidla platí i pro soubory s diakritikou nebo uvozovkami v názvu.
+
+### Schválení a jeho odebrání
+
+Štítek `human-approved` dává jen člověk, který změnu viděl. Schválení platí pro chráněnou část změny: seznam chráněných cest, které PR mění, a u každé obsah na obou stranách změny – na společném předkovi se základní větví (nebo že tam soubor není) a na commitu PR (blob a mód souboru; smazaný soubor jako smazaný). Cestu PR mění, když se liší mezi commitem a jeho společným předkem se základní větví; přejmenování se počítá na staré i nové cestě. Soubor ze `shrinkOnly` do chráněné části patří, jen když z něj položky nejen ubývají.
+
+Po pushi job Revoke approval porovná chráněnou část předchozí hlavy PR (`github.event.before`) a nové hlavy:
+
+| Push | Štítek |
+|---|---|
+| mění jen nechráněné soubory | zůstane |
+| sloučí základní větev do větve PR a chráněná část se nezmění | zůstane |
+| změní obsah chráněného souboru, přidá chráněnou cestu nebo některou přestane měnit | odebrán |
+| sloučí základní větev, která mezitím změnila chráněný soubor měněný v PR, i když verze z PR zůstane beze změny | odebrán |
+| force-push, po kterém předchozí hlava není v repu | odebrán |
+| workflow na předchozí hlavě neprošlo nebo nedoběhlo (zrušený běh, dva pushe těsně po sobě) | odebrán |
+| seznam chráněných cest na základní větvi nejde přečíst nebo selže čtení z GitHubu | odebrán |
+
+Znovuotevření PR štítek odebere vždy. Po odebrání člověk změnu posoudí a štítek přidá znovu. Recept štítek jen odebírá, nikdy ho nepřidává; bez štítku job Revoke approval neběží.
+
+Stejnou definici chráněné části používá runner AIQ (`honzapav/ai-queue-runner`, ADR-0010) pro schválení commit statusem. Definice se v receptu a v runneru mění společně.
+
+Protected files čeká na Revoke approval a řídí se jeho rozhodnutím, takže check a štítek si odpovídají. Revoke approval nespouští kód z PR; čte objekty gitu a běhy workflow z API. Volající job potřebuje `actions: read`.
 
 ## Výjimky z nálezů
 

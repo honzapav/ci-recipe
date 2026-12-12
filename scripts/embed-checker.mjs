@@ -1,6 +1,7 @@
 // Copies checker/protected-files.mjs into .github/workflows/protected-files.yml
-// between the CHECKER heredoc markers. A reusable workflow cannot check out its
-// own private repo from the caller, so the code travels inside the workflow.
+// between the CHECKER heredoc markers, once per job that runs it. A reusable
+// workflow cannot check out its own private repo from the caller, so the code
+// travels inside the workflow.
 //   node scripts/embed-checker.mjs          write the embedded copy
 //   node scripts/embed-checker.mjs --check  exit 1 when the copy is stale
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -16,26 +17,34 @@ if (source.includes('${{')) {
   process.exit(1);
 }
 const lines = readFileSync(WORKFLOW, 'utf8').split('\n');
-const start = lines.findIndex((line) => line.trim() === OPEN);
-const end = lines.findIndex((line, i) => i > start && line.trim() === CLOSE);
-if (start === -1 || end === -1) {
+const current = lines.join('\n');
+const out = [];
+let copies = 0;
+for (let i = 0; i < lines.length; i++) {
+  out.push(lines[i]);
+  if (lines[i].trim() !== OPEN) continue;
+  const end = lines.findIndex((line, j) => j > i && line.trim() === CLOSE);
+  if (end === -1) {
+    console.error(`${WORKFLOW}: heredoc opened on line ${i + 1} is not closed`);
+    process.exit(1);
+  }
+  const indent = lines[i].slice(0, lines[i].indexOf(OPEN));
+  for (const line of source.replace(/\n$/, '').split('\n')) out.push(line === '' ? '' : indent + line);
+  i = end - 1;
+  copies++;
+}
+if (copies === 0) {
   console.error(`${WORKFLOW}: heredoc markers not found`);
   process.exit(1);
 }
-const indent = lines[start].slice(0, lines[start].indexOf(OPEN));
-const body = source
-  .replace(/\n$/, '')
-  .split('\n')
-  .map((line) => (line === '' ? '' : indent + line));
-const next = [...lines.slice(0, start + 1), ...body, ...lines.slice(end)].join('\n');
-const current = lines.join('\n');
+const next = out.join('\n');
 
 if (process.argv.includes('--check')) {
   if (next !== current) {
     console.error(`${WORKFLOW} embeds a stale ${SOURCE}; run node scripts/embed-checker.mjs`);
     process.exit(1);
   }
-  console.log(`${WORKFLOW} embeds the current ${SOURCE}.`);
+  console.log(`${WORKFLOW} embeds the current ${SOURCE} (${copies}x).`);
 } else {
   writeFileSync(WORKFLOW, next);
   console.log(`${WORKFLOW} updated.`);

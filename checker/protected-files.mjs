@@ -31,7 +31,9 @@
 // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
 //
 // A human approves with the pull request label `human-approved`
-// (HUMAN_APPROVED=1); a push or reopen revokes it.
+// (HUMAN_APPROVED=1). The approval is bound to the protected part of the
+// change: after a push it holds only while the protected fingerprint is the
+// same (fingerprint, approvalCarries); a reopen revokes it.
 //
 // Paths come from `git diff -z`: without it git quotes a path with non-ASCII or
 // special characters ("\303\251.yml") and such a path would match no rule.
@@ -40,10 +42,18 @@
 //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>
 // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
 // loaded when a YAML file under shrinkOnly changes.
+//
+//   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
+// Exit: 0 the approval given on <before-sha> holds on <head-sha>, 1 it does not
+// (the fingerprint differs or cannot be compared).
 import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 export const APPROVAL_LABEL = 'human-approved';
+/** Content marker of a protected path that the commit does not have. */
+export const DELETED = 'deleted';
+/** Content marker of a protected path that the merge base does not have. */
+export const ABSENT = 'absent';
 export const CONFIG_PATH = '.github/protected-files.json';
 export const ALWAYS_APPROVAL = Object.freeze([
   '.github/workflows/**',
@@ -316,16 +326,116 @@ export function evaluate(changes, config, read, yaml) {
   return { blocked, approvable, generated };
 }
 
-function git(args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+/**
+ * Protected fingerprint of one commit of a pull request: the paths whose change
+ * needs the label (`approvable` of evaluate, so the same rules as the check),
+ * sorted, each with its content on both sides of the change: at the merge
+ * base and at that commit. The base side is part of it because a pull request
+ * that keeps its version of a file the base branch changed meanwhile now
+ * reverts that change, with the same content at the commit. `changes`,
+ * `config`, `read` and `yaml` as in evaluate, for the diff between the merge
+ * base and the commit. `baseBlobOf(path)` and `blobOf(path)` return what
+ * identifies the content at the merge base and at the commit (blob SHA), or
+ * null when the path is not there; they throw when it cannot be determined.
+ */
+export function fingerprint(changes, config, read, yaml, baseBlobOf, blobOf) {
+  const { approvable } = evaluate(changes, config, read, yaml);
+  return [...new Set(approvable.map(({ path }) => path))]
+    .sort()
+    .map((path) => ({ path, base: baseBlobOf(path) ?? ABSENT, blob: blobOf(path) ?? DELETED }));
+}
+
+/**
+ * True when both fingerprints are known and equal: the same protected paths
+ * with the same content at the merge base and at the commit. A caller that could not read one reliably (truncated
+ * file list, unreadable config, missing commit) passes null for it.
+ */
+export function sameFingerprint(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const complete = (entries) =>
+    entries.every(({ path, base, blob }) => [path, base, blob].every((v) => typeof v === 'string' && v !== ''));
+  if (!complete(a) || !complete(b)) return false;
+  const key = (entries) => JSON.stringify(entries.map(({ path, base, blob }) => [path, base, blob]));
+  return key(a) === key(b);
+}
+
+function git(args, cwd) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+const needsYaml = (changes, config) =>
+  changes.some(
+    ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+  );
+
+/**
+ * Protected fingerprint of `commit` from git objects: its diff against the
+ * merge base with `base`, the config from `base`. Content is the mode and
+ * blob SHA of the path at the merge base and at the commit. Throws when anything cannot be read: the
+ * commit is not in the repository, there is no merge base, the config on the
+ * base is invalid, the yaml package is needed and missing.
+ */
+export async function fingerprintAt(base, commit, cwd) {
+  const run = (args) => git(args, cwd);
+  if (!/^[0-9a-f]{40,64}$/.test(commit)) throw new Error(`${commit} is not a commit SHA`);
+  run(['cat-file', '-e', `${commit}^{commit}`]);
+  const mergeBase = run(['merge-base', base, commit]).trim();
+  if (!/^[0-9a-f]{40,64}$/.test(mergeBase)) throw new Error(`no merge base of ${base} and ${commit}`);
+  const blobAt = (rev) => (path) => {
+    const entry = run(['ls-tree', '-z', '--full-tree', rev, '--', path])
+      .split('\0')
+      .find((line) => line.slice(line.indexOf('\t') + 1) === path);
+    if (!entry) return null;
+    const [mode, , sha] = entry.slice(0, entry.indexOf('\t')).split(' ');
+    if (!/^[0-7]{6}$/.test(mode) || !/^[0-9a-f]{40,64}$/.test(sha)) throw new Error(`unexpected tree entry of ${path}`);
+    return `${mode} ${sha}`;
+  };
+  const changes = parseNameStatus(run(['diff', '--name-status', '--no-renames', '-z', mergeBase, commit]));
+  const onBase = run(['ls-tree', '-z', '--full-tree', base, '--', CONFIG_PATH]) !== '';
+  const config = parseConfig(onBase ? run(['show', `${base}:${CONFIG_PATH}`]) : null);
+  const yaml = needsYaml(changes, config) ? yamlApi(await import('yaml')) : null;
+  return fingerprint(
+    changes,
+    config,
+    (path) => ({
+      before: run(['show', `${mergeBase}:${path}`]),
+      after: run(['show', `${commit}:${path}`]),
+    }),
+    yaml,
+    blobAt(mergeBase),
+    blobAt(commit),
+  );
+}
+
+/**
+ * Whether the approval given on `before` holds on `head`: both are commits of
+ * the pull request against `base` and their protected fingerprints are equal
+ * (the same paths, the same content at each merge base and at each commit).
+ * Anything that prevents the comparison means it does not hold.
+ * Returns { carries, reason }.
+ */
+export async function approvalCarries(base, before, head, cwd) {
+  let fingerprints;
+  try {
+    fingerprints = [await fingerprintAt(base, before, cwd), await fingerprintAt(base, head, cwd)];
+  } catch (error) {
+    const detail = String(error.message).split('\n')[0];
+    return { carries: false, reason: `the protected part of ${before} and ${head} cannot be compared (${detail})` };
+  }
+  const [was, is] = fingerprints;
+  if (sameFingerprint(was, is)) {
+    const paths = is.map(({ path }) => path).join(', ') || 'no protected path';
+    return { carries: true, reason: `the protected part is the same on ${before} and ${head} (${paths})` };
+  }
+  const blobs = (entries) => new Map(entries.map(({ path, base, blob }) => [path, `${base} -> ${blob}`]));
+  const [old, now] = [blobs(was), blobs(is)];
+  const differing = [...new Set([...old.keys(), ...now.keys()])].filter((path) => old.get(path) !== now.get(path));
+  return { carries: false, reason: `the protected part changed: ${differing.sort().join(', ')}` };
 }
 
 /** Loads the yaml package when a changed path needs it; null otherwise. */
 async function loadYaml(changes, config) {
-  const needed = changes.some(
-    ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
-  );
-  if (!needed) return null;
+  if (!needsYaml(changes, config)) return null;
   try {
     return yamlApi(await import('yaml'));
   } catch {
@@ -416,4 +526,17 @@ async function main() {
   process.exit(failed === 0 ? 0 : 1);
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();
+async function approvalMain() {
+  const [base, before, head] = process.argv.slice(3);
+  if (!base || !before || !head) {
+    console.error('usage: protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>');
+    process.exit(1);
+  }
+  const { carries, reason } = await approvalCarries(base, before, head);
+  console.log(`Approval ${carries ? 'kept' : 'revoked'}: ${reason}.`);
+  process.exit(carries ? 0 : 1);
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  await (process.argv[2] === '--approval-carries' ? approvalMain() : main());
+}
