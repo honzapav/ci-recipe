@@ -2,6 +2,12 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.5.0
+
+- Fallow audit: Fallow, který repo instaluje (devDependency `fallow`), má přednost před vstupem `fallow-version`. Výchozí verze pro repo bez něj je 3.57.0 místo 3.28.0, která hlásila na PR všechny nálezy ve změněných souborech, ne jen ty, které PR přidal.
+- Šablona `templates/dependabot.yml`: `cooldown` 7 dní v každém bloku; bezpečnostních aktualizací se netýká.
+- Repa s receptem připnutým na SHA změnu dostanou až povýšením odkazu.
+
 ## v1.4.0
 
 - Release PR z release-please (větev `release-please--*` ve stejném repu, autor z `releasePleaseAuthors`, výchozí `github-actions[bot]`) projde Protected files bez štítku `human-approved`, když soubory pod `approval` mění jen verzi (`version` nejvyšší úrovně v JSON, `version` v `[package]` nebo `[workspace.package]` v TOML). Popis v README, Release PR z release-please.
