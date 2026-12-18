@@ -81,9 +81,9 @@ on:
         type: boolean
         default: true
       fallow-version:
-        description: Fallow version.
+        description: Fallow version when the repo does not install Fallow itself (devDependency fallow).
         type: string
-        default: 3.28.0
+        default: 3.57.0
       oxlint:
         description: Run type-aware Oxlint when the repo has .oxlintrc.json.
         type: boolean
@@ -285,7 +285,14 @@ jobs:
         env:
           FALLOW_VERSION: ${{ inputs.fallow-version }}
           BASE_REF: ${{ github.base_ref }}
-        run: npx -y "fallow@$FALLOW_VERSION" audit --base "origin/$BASE_REF"
+        # Fallow the repo installs wins, so the audit in CI is the same as the local one.
+        run: |
+          if [ -x node_modules/.bin/fallow ]; then
+            node_modules/.bin/fallow audit --base "origin/$BASE_REF"
+          else
+            echo "::notice::fallow is not installed by the repo; using fallow $FALLOW_VERSION"
+            npx -y "fallow@$FALLOW_VERSION" audit --base "origin/$BASE_REF"
+          fi
 
   gitleaks:
     name: Secrets (Gitleaks)

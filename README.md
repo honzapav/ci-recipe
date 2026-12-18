@@ -12,7 +12,7 @@ Workflow `ci.yml`:
 
 | Job (název checku) | Kroky | Kdy |
 |---|---|---|
-| Build and test | instalace (npm nebo pnpm podle lockfilu), Biome (`biome ci`), typecheck, testy, build, Oxlint type-aware (jen když repo má `.oxlintrc.json`), Fallow audit 3.28.0 | push i PR; Fallow jen na PR a padá jen na nálezech, které PR přidá |
+| Build and test | instalace (npm nebo pnpm podle lockfilu), Biome (`biome ci`), typecheck, testy, build, Oxlint type-aware (jen když repo má `.oxlintrc.json`), Fallow audit (verze z repa, jinak 3.57.0) | push i PR; Fallow jen na PR a padá jen na nálezech, které PR přidá |
 | Secrets (Gitleaks) | Gitleaks 8.30.1 (binárka, ověřený checksum) | PR: commity PR; push: pushnuté commity; úplný sken: celá historie, jen hlásí |
 | SAST (Semgrep) | Semgrep CE 1.188.0, `p/default p/typescript p/secrets`, bez přihlášení, metriky vypnuté, padá od závažnosti ERROR | PR: jen nálezy, které PR přidá; push: jen nálezy, které přidají pushnuté commity; úplný sken: celé repo, jen hlásí |
 | Workflows (zizmor) | zizmor 1.33.1 offline nad `.github/workflows` | push i PR |
@@ -96,7 +96,7 @@ Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secr
 | `biome-lint-all` | `true` | Při `changed` navíc `biome lint` nad celým repem. |
 | `biome-args` | prázdné | Další argumenty, např. `--error-on-warnings`. |
 | `typecheck-command`, `test-command`, `build-command` | `auto` | `auto` = skript `typecheck` / `test` / `build` z `package.json`, když existuje; `skip` = nespouštět; jinak shellový příkaz. |
-| `fallow`, `fallow-version` | `true`, `3.28.0` | Fallow audit na PR. |
+| `fallow`, `fallow-version` | `true`, `3.57.0` | Fallow audit na PR. Fallow nainstalovaný repem (devDependency `fallow`) má přednost, takže CI audituje stejnou verzí jako vývojář a agent lokálně; vstup platí jen pro repo bez něj. |
 | `oxlint` | `true` | Oxlint `--type-aware -c .oxlintrc.json`, jen když soubor existuje. Použije oxlint z repa, jinak pinnutou verzi. |
 | `gitleaks`, `semgrep`, `zizmor` | `true` | Bezpečnostní joby. |
 | `gitleaks-config` | prázdné | Cesta ke konfiguraci Gitleaks v repu. Prázdné = Gitleaks si ji najde sám (`.gitleaks.toml` v kořeni repa, jinak vestavěná pravidla). |
