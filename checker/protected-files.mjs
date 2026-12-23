@@ -49,7 +49,8 @@
 //   node protected-files.mjs <base-ref>
 //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>,
 //        HEAD_REF, PR_AUTHOR, HEAD_REPO, REPO (the release pull request exception)
-// Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
+// Exit: 0 pass, 1 findings, 2 setup error, 3 only the human approval is missing
+// (WAITING_FOR_APPROVAL: the job passes and its Human approval step is skipped). Only dependency: the yaml package,
 // loaded when a YAML file under shrinkOnly changes.
 //
 //   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
@@ -59,6 +60,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 export const APPROVAL_LABEL = 'human-approved';
+// Exit code of a pull request that only waits for a human: nothing blocked, the
+// label is missing. Not a failure of the change, so the job passes (see the workflow).
+export const WAITING_FOR_APPROVAL = 3;
 /** Content marker of a protected path that the commit does not have. */
 export const DELETED = 'deleted';
 /** Content marker of a protected path that the merge base does not have. */
@@ -548,6 +552,17 @@ async function loadYaml(changes, config) {
   }
 }
 
+/** Exit code of the check: blocked paths fail, unapproved paths only wait for a human. */
+export function exitCode(blocked, waiting, base = 'the base') {
+  if (blocked > 0) return 1;
+  if (waiting > 0) {
+    console.log(`Protected files: nothing blocked against ${base}, waiting for human approval (label ${APPROVAL_LABEL}).`);
+    return WAITING_FOR_APPROVAL;
+  }
+  console.log(`Protected files: nothing blocked against ${base}.`);
+  return 0;
+}
+
 async function main() {
   const base = process.argv[2];
   if (!base) {
@@ -637,13 +652,11 @@ async function main() {
       console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
     } else {
       console.log(
-        `::error file=${path}::${message} If a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+        `::warning file=${path}::${message} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
       );
     }
   }
-  const failed = blocked.length + (approved ? 0 : approvable.length);
-  if (failed === 0) console.log(`Protected files: nothing blocked against ${base}.`);
-  process.exit(failed === 0 ? 0 : 1);
+  process.exit(exitCode(blocked.length, approved ? 0 : approvable.length, base));
 }
 
 async function approvalMain() {

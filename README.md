@@ -21,7 +21,7 @@ Workflow `protected-files.yml`:
 
 | Job | Co dělá |
 |---|---|
-| Protected files | Shodí PR, který mění chráněné soubory (viz níž). Pravidla jsou kód v tomhle repu, seznam cest je v repu aplikace a čte se ze základní větve. |
+| Protected files | Shodí PR, který mění chráněné soubory proti pravidlům (viz níž). PR, kterému chybí jen schválení, neshodí: job projde, krok Human approval se přeskočí a souhrn běhu říká „Waiting for human approval“. Pravidla jsou kód v tomhle repu, seznam cest je v repu aplikace a čte se ze základní větve. |
 | Revoke approval | Po pushi odebere štítek `human-approved`, když se změnila chráněná část změny; po znovuotevření PR vždy (viz Schválení a jeho odebrání). Běží před Protected files. Jediný job s `pull-requests: write`. |
 
 ## Jak repo recept volá
@@ -80,7 +80,7 @@ jobs:
 
 Chráněné soubory jsou ve vlastním workflow, aby změna štítku nespouštěla celý build.
 
-Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secrets (Gitleaks)`, `CI / SAST (Semgrep)`, `CI / Workflows (zizmor)`, `Guard / Protected files`. Názvy jobů v receptu se nemění; repo drží názvy volajících jobů `CI` a `Guard`.
+Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secrets (Gitleaks)`, `CI / SAST (Semgrep)`, `CI / Workflows (zizmor)`, `Guard / Protected files`. `Guard / Protected files` jako povinná kontrola zastaví jen porušení pravidel, ne chybějící schválení (viz Schválení a jeho odebrání). Názvy jobů v receptu se nemění; repo drží názvy volajících jobů `CI` a `Guard`.
 
 ### Vstupy `ci.yml`
 
@@ -206,13 +206,16 @@ Po pushi job Revoke approval porovná chráněnou část předchozí hlavy PR (`
 | sloučí základní větev, která mezitím změnila chráněný soubor měněný v PR, i když verze z PR zůstane beze změny | odebrán |
 | force-push, po kterém předchozí hlava není v repu | odebrán |
 | workflow na předchozí hlavě neprošlo nebo nedoběhlo (zrušený běh, dva pushe těsně po sobě) | odebrán |
+| workflow na předchozí hlavě prošlo, ale čekalo na schválení (krok Human approval přeskočen) | odebrán |
 | seznam chráněných cest na základní větvi nejde přečíst nebo selže čtení z GitHubu | odebrán |
 
 Znovuotevření PR štítek odebere vždy. Po odebrání člověk změnu posoudí a štítek přidá znovu. Recept štítek jen odebírá, nikdy ho nepřidává; bez štítku job Revoke approval neběží.
 
 Stejnou definici chráněné části používá runner AIQ (`honzapav/ai-queue-runner`, ADR-0010) pro schválení commit statusem. Definice se v receptu a v runneru mění společně.
 
-Protected files čeká na Revoke approval a řídí se jeho rozhodnutím, takže check a štítek si odpovídají. Revoke approval nespouští kód z PR; čte objekty gitu a běhy workflow z API. Volající job potřebuje `actions: read`.
+Protected files není brána sloučení: PR, který čeká na schválení, projde zeleně. Sloučení bez schválení hlídá runner AIQ (krok chráněných cest), ne povinná kontrola v GitHubu. Kdo slučuje mimo runner, schválení ověří sám.
+
+Protected files čeká na Revoke approval a řídí se jeho rozhodnutím, takže check a štítek si odpovídají. Revoke approval nespouští kód z PR; čte objekty gitu a běhy workflow z API, u běhu na předchozí hlavě i výsledek kroku Human approval. Volající job potřebuje `actions: read`.
 
 ## Výjimky z nálezů
 

@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
+  WAITING_FOR_APPROVAL,
+  exitCode,
   ABSENT,
   DELETED,
   approvalCarries,
@@ -593,9 +595,10 @@ test('release pull request: only versions in tauri.conf.json, Cargo.toml and pac
 
 test('release pull request: another field of tauri.conf.json still needs the label', () =>
   withRelease(RELEASE_BRANCH, { 'apps/desktop/tauri.conf.json': tauri('1.1.0', 'Renamed') }, {}, ({ status, stdout }) => {
-    assert.equal(status, 1, stdout);
-    assert.match(stdout, /::error file=apps\/desktop\/tauri\.conf\.json::/);
-    assert.doesNotMatch(stdout, /::error file=apps\/desktop\/Cargo\.toml::/);
+    assert.equal(status, WAITING_FOR_APPROVAL, stdout);
+    assert.match(stdout, /::warning file=apps\/desktop\/tauri\.conf\.json::.*Waiting for human approval/);
+    assert.doesNotMatch(stdout, /::(warning|error) file=apps\/desktop\/Cargo\.toml::/);
+    assert.doesNotMatch(stdout, /::error /);
   }));
 
 test('release pull request: a version-only change from another branch or author needs the label', async () => {
@@ -606,8 +609,8 @@ test('release pull request: a version-only change from another branch or author 
     [RELEASE_BRANCH, { PR_AUTHOR: '' }],
   ]) {
     await withRelease(branch, {}, env, ({ status, stdout }) => {
-      assert.equal(status, 1, `${branch} ${JSON.stringify(env)}: ${stdout}`);
-      assert.match(stdout, /::error file=apps\/desktop\/tauri\.conf\.json::/);
+      assert.equal(status, WAITING_FOR_APPROVAL, `${branch} ${JSON.stringify(env)}: ${stdout}`);
+      assert.match(stdout, /::warning file=apps\/desktop\/tauri\.conf\.json::/);
     });
   }
 });
@@ -619,3 +622,20 @@ test('release pull request: the label still approves what the exception does not
     { HUMAN_APPROVED: '1' },
     ({ status, stdout }) => assert.equal(status, 0, stdout),
   ));
+
+// Waiting for a human is not a failure: the job passes, only Human approval is skipped.
+
+test('exitCode: blocked paths fail, unapproved paths only wait, nothing passes', () => {
+  assert.equal(exitCode(1, 0), 1);
+  assert.equal(exitCode(1, 2), 1, 'a blocked path fails even while others wait');
+  assert.equal(exitCode(0, 2), WAITING_FOR_APPROVAL);
+  assert.equal(exitCode(0, 0), 0);
+});
+
+test('the workflow passes while waiting and an approval carries only from a run whose Human approval step passed', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/protected-files.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /if \[ "\$code" -eq 3 \]; then\n\s+echo "approval=waiting" >> "\$GITHUB_OUTPUT"/);
+  assert.match(workflow, /- name: Human approval\n\s+if: \$\{\{ steps\.check\.outputs\.approval != 'waiting' \}\}/);
+  assert.match(workflow, /select\(\.name == "Human approval"\)\]\[0\]\.conclusion == "success"/);
+  assert.match(workflow, /actions\/runs\/\$\{verdict#ok \}\/jobs/);
+});
