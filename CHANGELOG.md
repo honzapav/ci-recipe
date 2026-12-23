@@ -2,6 +2,13 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.8.0
+
+- Kontrola chráněných souborů (`checker/protected-files.mjs`) je stejná jako v `Tempo-Ventures/ci-recipe` 1.14.0. Tento veřejný recept je její zdroj: runner AIQ si ji čte odsud a Tempo recept shodí svůj self-check, když se jeho kopie liší.
+- Vestavěně chráněné jsou jen pojistky. Nově potřebuje štítek PR, který mění cokoli v `.github/`, `.claude/` (kromě `.claude/rules/` a `.claude/CLAUDE.md`), `.mcp.json`, konfiguraci opencode, `.agents/skills/`, `.sandcastle/`, `REVIEW.md`, CODEOWNERS a varianty konfigurace Semgrep a zizmor, bez ohledu na velikost písmen a seznam repa.
+- Instrukce agentů (`CLAUDE.md`, `AGENTS.md`, `.claude/rules/`) vestavěně chráněné nejsou; repo, které je chce chránit, je uvede pod `approval` ve svém `.github/protected-files.json`.
+- Cesty se porovnávají po normalizaci Unicode NFKC; cesta s řídicím znakem nebo segmentem, který se normalizací změní na oddělovač či tečkový segment, potřebuje štítek v každém repu. Výpis kontroly kóduje cestu a zprávu v příkazech workflow.
+
 ## v1.7.0
 
 - Repa volají recept vždy na `@main`, bez SHA. Merge do `main` je okamžitě účinný ve všech volajících repech; změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.

@@ -104,16 +104,34 @@ jobs:
           //   generated   a copy produced by a generator: deleting or renaming is blocked;
           //               adding or modifying passes only when the generator check
           //               command (workflow input) succeeds.
-          // Always under `approval`: .github/workflows/**, .github/actions/**,
-          // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
+          // Always under `approval`, whatever the repo lists (safeguards only), in any
+          // letter case: all of .github/, CODEOWNERS where GitHub reads it, REVIEW.md in
+          // the root and the scanner configs (ALWAYS_APPROVAL), and what decides what an
+          // agent may run or reach, at any depth: all of .claude/ except instruction
+          // text (isClaudeConfig), .mcp.json, opencode.json(c), .opencode, .agents/skills
+          // and .sandcastle
+          // (AGENT_CONFIG_FILES). A path with a control or line-separator character, or
+          // with a segment that NFKC turns into a separator or a dot segment
+          // (hasUnsafeSegment), always needs the label too.
+          // Agent instruction text (CLAUDE.md, CLAUDE.local.md, AGENTS.md, the contents
+          // of .claude/rules/ and CLAUDE.md directly inside .claude/) is not built in;
+          // the Review check watches it. A repo that wants it protected lists it under
+          // `approval`.
           //
           // Release pull requests of release-please: a pull request from a head branch
           // `release-please--*` in the same repository, opened by one of the logins in
-          // `releasePleaseAuthors` (default: github-actions[bot]), passes an `approval`
-          // path without the label when the file only changes its version: one line,
-          // the top-level "version" of a JSON file or `version` under [package] or
-          // [workspace.package] of a TOML file (versionOnly). Any other change of such a
-          // path, and every always-protected path, still needs the label.
+          // `releasePleaseAuthors` (default: github-actions[bot]), passes a path the repo
+          // lists under `approval` without the label when the file only changes its
+          // version: one line, the top-level "version" of a JSON file or `version` under
+          // [package] or [workspace.package] of a TOML file (versionOnly). Any other
+          // change of such a path, and every built-in path, still needs the label.
+          //
+          // Matching: paths are split on `/` first and each segment is normalised, so
+          // normalisation never changes which segments a path has. Paths and patterns
+          // are compared after Unicode NFKC, the built-in
+          // paths also in lower case, because a case-insensitive file system (APFS) checks
+          // `.claude/\u017fettings.json` out as `.claude/settings.json`. `*` and `**`
+          // match every character, line breaks included.
           //
           // A human approves with the pull request label `human-approved`
           // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
@@ -145,16 +163,122 @@ jobs:
           /** Content marker of a protected path that the merge base does not have. */
           export const ABSENT = 'absent';
           export const CONFIG_PATH = '.github/protected-files.json';
+          /**
+           * Paths under `approval` in every repo, compared in any letter case: all of
+           * .github/ (workflows, actions, scripts they call, Dependabot, the list of
+           * protected paths), CODEOWNERS where GitHub reads it, the repo's rules for
+           * the Review check and the scanner configs. A bare directory name covers the
+           * path replaced by a symlink or a file.
+           */
           export const ALWAYS_APPROVAL = Object.freeze([
-            '.github/workflows/**',
-            '.github/actions/**',
-            CONFIG_PATH,
+            '.github',
+            '.github/**',
+            'CODEOWNERS',
+            'docs/CODEOWNERS',
+            'REVIEW.md',
             '.gitleaks.toml',
             '.gitleaksignore',
             '.semgrepignore',
-            '.github/zizmor.yml',
+            '.semgrep',
+            '.semgrep/**',
+            '.semgrep.yml',
+            '.semgrep.yaml',
             'zizmor.yml',
+            'zizmor.yaml',
           ]);
+          /**
+           * Files that decide what an agent may run or reach, at any depth and in any
+           * letter case, next to .claude/ (isClaudeConfig): .mcp.json and opencode
+           * config connect servers and tools; opencode loads project skills with their
+           * bundled scripts from .agents/skills; .sandcastle is the agent's sandbox. A
+           * bare directory name covers the path replaced by a symlink or a file.
+           */
+          export const AGENT_CONFIG_FILES = Object.freeze([
+            '**/.mcp.json',
+            '**/opencode.json',
+            '**/opencode.jsonc',
+            '**/.opencode',
+            '**/.opencode/**',
+            '**/.agents',
+            '**/.agents/skills',
+            '**/.agents/skills/**',
+            '**/.sandcastle',
+            '**/.sandcastle/**',
+          ]);
+          /** Agent instruction files by name, at any depth and in any letter case. */
+          export const INSTRUCTION_FILES = Object.freeze(['**/CLAUDE.md', '**/CLAUDE.local.md', '**/AGENTS.md']);
+
+          /** Unicode NFKC of a pattern. */
+          const nfkc = (text) => text.normalize('NFKC');
+          /**
+           * Unicode NFKC of a path, segment by segment: how every path is compared. The
+           * path is split on `/` before normalising; hasUnsafeSegment catches a segment
+           * whose normal form would add a separator.
+           */
+          const nfkcPath = (path) => path.split('/').map(nfkc).join('/');
+          /** NFKC and lower case: how the built-in paths and their patterns are compared. */
+          const fold = (text) => nfkcPath(text).toLowerCase();
+          const UNSAFE_SEGMENT = /[/\\]|^\.\.?$/;
+          /**
+           * True for a path with a segment whose NFKC form contains `/` or `\` or is
+           * `.` or `..` (U+FF0F fullwidth solidus, U+FF3C fullwidth backslash, U+FF0E
+           * fullwidth full stop, U+2024 one dot leader and the like). After
+           * normalisation such a path would have other segments than it really has, so
+           * no rule can place it. Such a change always needs the label.
+           */
+          export const hasUnsafeSegment = (path) => path.split('/').some((segment) => UNSAFE_SEGMENT.test(nfkc(segment)));
+          const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+          /**
+           * True for a path with a control or line-separator character (U+0000-U+001F,
+           * U+007F-U+009F, U+2028, U+2029). Such a change always needs the label.
+           */
+          export const hasControlChar = (path) => CONTROL.test(path);
+
+          const anyCase = (globs) => {
+            const res = globs.map((glob) => globToRegExp(fold(glob)));
+            return (folded) => res.some((re) => re.test(folded));
+          };
+          const alwaysListed = anyCase(ALWAYS_APPROVAL);
+          const agentListed = anyCase(AGENT_CONFIG_FILES);
+          const instructionNamed = anyCase(INSTRUCTION_FILES);
+
+          /**
+           * Where a folded path lies under its last `.claude` segment: null outside
+           * .claude, otherwise whether it is instruction text (the contents of
+           * .claude/rules/ or CLAUDE.md directly inside .claude/). The last segment
+           * decides, so .claude/rules/.claude/settings.json is not instruction text.
+           */
+          function underClaude(folded) {
+            const parts = folded.split('/');
+            const i = parts.lastIndexOf('.claude');
+            if (i < 0) return null;
+            const rest = parts.slice(i + 1);
+            const rule = rest[0] === 'rules' && rest.length > 1;
+            return { instruction: rule || rest.join('/') === 'claude.md' };
+          }
+
+          /**
+           * True for a path in or at .claude/ at any depth that is not instruction
+           * text: settings, hooks, agents, skills, commands, plugins, anything else,
+           * .claude and .claude/rules themselves as a file or symlink.
+           */
+          export const isClaudeConfig = (path) => underClaude(fold(path))?.instruction === false;
+          /** True for agent config: isClaudeConfig or a path of AGENT_CONFIG_FILES. */
+          export const isAgentConfig = (path) => isClaudeConfig(path) || agentListed(fold(path));
+          /** True for a path of ALWAYS_APPROVAL. */
+          export const isAlwaysApproval = (path) => alwaysListed(fold(path));
+          /** True for a path the Guard protects in every repo, whatever its list says. */
+          export const isBuiltIn = (path) =>
+            hasControlChar(path) || hasUnsafeSegment(path) || isAgentConfig(path) || isAlwaysApproval(path);
+          /**
+           * True for agent instruction text the Guard does not protect by itself:
+           * INSTRUCTION_FILES and the instruction text under .claude/, outside the
+           * built-in paths (.claude/x/CLAUDE.md or .sandcastle/CLAUDE.md are built in).
+           */
+          export const isInstructionFile = (path) => {
+            const folded = fold(path);
+            return (instructionNamed(folded) || underClaude(folded)?.instruction === true) && !isBuiltIn(path);
+          };
           const KEYS = ['immutable', 'never', 'approval', 'shrinkOnly', 'generated'];
           /** Head branch prefix of release-please pull requests. */
           export const RELEASE_BRANCH_PREFIX = 'release-please--';
@@ -162,7 +286,10 @@ jobs:
           export const DEFAULT_RELEASE_AUTHORS = Object.freeze(['github-actions[bot]']);
           const RELEASE_AUTHORS_KEY = 'releasePleaseAuthors';
 
-          /** Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. */
+          /**
+           * Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. The
+           * dotAll flag makes `**` match every character, a line break included.
+           */
           export function globToRegExp(glob) {
             let re = '';
             for (let i = 0; i < glob.length; i++) {
@@ -185,13 +312,48 @@ jobs:
                 re += c.replace(/[.+^$()|[\]\\{}]/g, '\\$&');
               }
             }
-            return new RegExp(`^${re}$`);
+            return new RegExp(`^${re}$`, 's');
           }
 
+          /**
+           * Predicate of a path for a glob list of the repo: NFKC on both sides (the
+           * path segment by segment), case kept. The path as git gives it is tried too,
+           * so normalisation only ever adds matches.
+           */
           const matcher = (globs) => {
-            const res = globs.map(globToRegExp);
-            return (path) => res.some((re) => re.test(path));
+            const res = globs.map((glob) => globToRegExp(nfkc(glob)));
+            return (path) => {
+              const normal = nfkcPath(path);
+              return res.some((re) => re.test(normal) || re.test(path));
+            };
           };
+
+          /**
+           * Paths the Guard protects under `config` (from parseConfig): the built-in
+           * paths and the repo's immutable, never, approval, generated and shrinkOnly
+           * paths. Returns a predicate of a path.
+           */
+          export function protectedByGuard(config) {
+            const listed = matcher([
+              ...config.immutable,
+              ...config.never,
+              ...config.approval,
+              ...config.generated,
+              ...config.shrinkOnly.map((entry) => entry.path),
+            ]);
+            return (path) => isBuiltIn(path) || listed(path);
+          }
+
+          /**
+           * Paths the Review check reads in depth: everything the Guard protects under
+           * `config` and agent instruction files, which only the Review watches.
+           * Returns a predicate of a path. The Review check has no list of its own, so
+           * a path the Guard protects cannot be missing here.
+           */
+          export function protectedForReview(config) {
+            const guarded = protectedByGuard(config);
+            return (path) => guarded(path) || isInstructionFile(path);
+          }
 
           /** True for paths parsed as YAML under shrinkOnly. */
           export const isYamlPath = (path) => /\.ya?ml$/i.test(path);
@@ -227,7 +389,6 @@ jobs:
               }
               out[key] = value;
             }
-            out.approval = [...ALWAYS_APPROVAL, ...out.approval];
             const authors = raw[RELEASE_AUTHORS_KEY] ?? DEFAULT_RELEASE_AUTHORS;
             if (!Array.isArray(authors) || authors.some((v) => typeof v !== 'string' || v.trim() === '')) {
               throw new Error(`${CONFIG_PATH}: "${RELEASE_AUTHORS_KEY}" must be an array of GitHub logins`);
@@ -426,19 +587,19 @@ jobs:
            * `read(path)` returns { before, after } file contents (shrinkOnly only).
            * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
            * `release` is true for a release pull request (isReleasePullRequest): a
-           * modified `approval` path that is not always protected and changes only its
-           * version (versionOnly) then passes without the label; `read` is called for it.
+           * modified path the repo lists under `approval` that is not built in and
+           * changes only its version (versionOnly) then passes without the label; `read`
+           * is called for it.
            * Returns { blocked, approvable, generated, releaseVersions }: `blocked` fails
            * always, `approvable` fails without the label, `generated` lists paths the
            * caller must verify with the generator check, `releaseVersions` the paths
            * that passed as version-only changes of a release pull request.
            */
           export function evaluate(changes, config, read, yaml, release = false) {
-            const alwaysApproval = matcher(ALWAYS_APPROVAL);
             const is = Object.fromEntries(
               KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
             );
-            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ re: globToRegExp(path), key }));
+            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ is: matcher([path]), key }));
             const blocked = [];
             const approvable = [];
             const generated = [];
@@ -452,8 +613,29 @@ jobs:
                 });
                 continue;
               }
-              if (is.approval(path)) {
-                if (release && status === 'M' && !alwaysApproval(path)) {
+              if (hasControlChar(path)) {
+                approvable.push({
+                  path,
+                  message: `${JSON.stringify(path)} (${status}): a path with a control or line-separator character is changed only with a human's decision. Revert the change and use a plain file name.`,
+                });
+                continue;
+              }
+              if (hasUnsafeSegment(path)) {
+                approvable.push({
+                  path,
+                  message: `${JSON.stringify(path)} (${status}): a path with a segment that Unicode normalisation turns into a separator or a dot segment is changed only with a human's decision. Revert the change and use a plain file name.`,
+                });
+                continue;
+              }
+              if (isAgentConfig(path)) {
+                approvable.push({
+                  path,
+                  message: `${path} (${status}): .claude/ outside instruction text (settings, hooks, agent, skill and command definitions and the rest), MCP and opencode config, .agents/skills and the sandbox decide what an agent may run or reach and are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
+                });
+                continue;
+              }
+              if (isAlwaysApproval(path) || is.approval(path)) {
+                if (release && status === 'M' && !isAlwaysApproval(path)) {
                   let ok = false;
                   try {
                     ok = versionOnly(path, read(path));
@@ -467,7 +649,7 @@ jobs:
                 }
                 approvable.push({
                   path,
-                  message: `${path} (${status}): CI workflows, the protected-files list, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
+                  message: `${path} (${status}): .github/ (CI workflows, the protected-files list), CODEOWNERS, REVIEW.md, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
                 });
                 continue;
               }
@@ -489,7 +671,7 @@ jobs:
                 });
                 continue;
               }
-              const rules = shrinkRules.filter(({ re }) => re.test(path));
+              const rules = shrinkRules.filter((rule) => rule.is(path));
               if (rules.length > 0) {
                 let ok = false;
                 if (status === 'M') {
@@ -550,7 +732,7 @@ jobs:
 
           const needsYaml = (changes, config) =>
             changes.some(
-              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => matcher([rule.path])(path)),
             );
 
           /**
@@ -629,6 +811,10 @@ jobs:
             }
           }
 
+          /** Workflow command text: a path or message cannot start a new command. */
+          const commandData = (text) => String(text).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+          const commandProp = (text) => commandData(text).replace(/:/g, '%3A').replace(/,/g, '%2C');
+
           /** Exit code of the check: blocked paths fail, unapproved paths only wait for a human. */
           export function exitCode(blocked, waiting, base = 'the base') {
             if (blocked > 0) return 1;
@@ -684,7 +870,7 @@ jobs:
             const release = isReleasePullRequest(pullRequest, config);
             if (release) {
               console.log(
-                `Release pull request of release-please (${pullRequest.headRef} by ${pullRequest.author}): an "approval" path that changes only its version passes without the label.`,
+                `Release pull request of release-please (${commandData(pullRequest.headRef)} by ${commandData(pullRequest.author)}): a path listed under "approval" that changes only its version passes without the label.`,
               );
             }
             const { blocked, approvable, generated, releaseVersions } = evaluate(
@@ -698,7 +884,7 @@ jobs:
               release,
             );
             for (const path of releaseVersions) {
-              console.log(`::notice file=${path}::only the version changes in this release pull request; no label needed.`);
+              console.log(`::notice file=${commandProp(path)}::only the version changes in this release pull request; no label needed.`);
             }
 
             if (generated.length > 0) {
@@ -723,13 +909,13 @@ jobs:
               }
             }
 
-            for (const { path, message } of blocked) console.log(`::error file=${path}::${message}`);
+            for (const { path, message } of blocked) console.log(`::error file=${commandProp(path)}::${commandData(message)}`);
             for (const { path, message } of approvable) {
               if (approved) {
-                console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
+                console.log(`::notice file=${commandProp(path)}::approved by label ${APPROVAL_LABEL}: ${commandData(message)}`);
               } else {
                 console.log(
-                  `::warning file=${path}::${message} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+                  `::warning file=${commandProp(path)}::${commandData(message)} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
                 );
               }
             }
@@ -898,16 +1084,34 @@ jobs:
           //   generated   a copy produced by a generator: deleting or renaming is blocked;
           //               adding or modifying passes only when the generator check
           //               command (workflow input) succeeds.
-          // Always under `approval`: .github/workflows/**, .github/actions/**,
-          // .github/protected-files.json and the scanner configs (ALWAYS_APPROVAL).
+          // Always under `approval`, whatever the repo lists (safeguards only), in any
+          // letter case: all of .github/, CODEOWNERS where GitHub reads it, REVIEW.md in
+          // the root and the scanner configs (ALWAYS_APPROVAL), and what decides what an
+          // agent may run or reach, at any depth: all of .claude/ except instruction
+          // text (isClaudeConfig), .mcp.json, opencode.json(c), .opencode, .agents/skills
+          // and .sandcastle
+          // (AGENT_CONFIG_FILES). A path with a control or line-separator character, or
+          // with a segment that NFKC turns into a separator or a dot segment
+          // (hasUnsafeSegment), always needs the label too.
+          // Agent instruction text (CLAUDE.md, CLAUDE.local.md, AGENTS.md, the contents
+          // of .claude/rules/ and CLAUDE.md directly inside .claude/) is not built in;
+          // the Review check watches it. A repo that wants it protected lists it under
+          // `approval`.
           //
           // Release pull requests of release-please: a pull request from a head branch
           // `release-please--*` in the same repository, opened by one of the logins in
-          // `releasePleaseAuthors` (default: github-actions[bot]), passes an `approval`
-          // path without the label when the file only changes its version: one line,
-          // the top-level "version" of a JSON file or `version` under [package] or
-          // [workspace.package] of a TOML file (versionOnly). Any other change of such a
-          // path, and every always-protected path, still needs the label.
+          // `releasePleaseAuthors` (default: github-actions[bot]), passes a path the repo
+          // lists under `approval` without the label when the file only changes its
+          // version: one line, the top-level "version" of a JSON file or `version` under
+          // [package] or [workspace.package] of a TOML file (versionOnly). Any other
+          // change of such a path, and every built-in path, still needs the label.
+          //
+          // Matching: paths are split on `/` first and each segment is normalised, so
+          // normalisation never changes which segments a path has. Paths and patterns
+          // are compared after Unicode NFKC, the built-in
+          // paths also in lower case, because a case-insensitive file system (APFS) checks
+          // `.claude/\u017fettings.json` out as `.claude/settings.json`. `*` and `**`
+          // match every character, line breaks included.
           //
           // A human approves with the pull request label `human-approved`
           // (HUMAN_APPROVED=1). The approval is bound to the protected part of the
@@ -939,16 +1143,122 @@ jobs:
           /** Content marker of a protected path that the merge base does not have. */
           export const ABSENT = 'absent';
           export const CONFIG_PATH = '.github/protected-files.json';
+          /**
+           * Paths under `approval` in every repo, compared in any letter case: all of
+           * .github/ (workflows, actions, scripts they call, Dependabot, the list of
+           * protected paths), CODEOWNERS where GitHub reads it, the repo's rules for
+           * the Review check and the scanner configs. A bare directory name covers the
+           * path replaced by a symlink or a file.
+           */
           export const ALWAYS_APPROVAL = Object.freeze([
-            '.github/workflows/**',
-            '.github/actions/**',
-            CONFIG_PATH,
+            '.github',
+            '.github/**',
+            'CODEOWNERS',
+            'docs/CODEOWNERS',
+            'REVIEW.md',
             '.gitleaks.toml',
             '.gitleaksignore',
             '.semgrepignore',
-            '.github/zizmor.yml',
+            '.semgrep',
+            '.semgrep/**',
+            '.semgrep.yml',
+            '.semgrep.yaml',
             'zizmor.yml',
+            'zizmor.yaml',
           ]);
+          /**
+           * Files that decide what an agent may run or reach, at any depth and in any
+           * letter case, next to .claude/ (isClaudeConfig): .mcp.json and opencode
+           * config connect servers and tools; opencode loads project skills with their
+           * bundled scripts from .agents/skills; .sandcastle is the agent's sandbox. A
+           * bare directory name covers the path replaced by a symlink or a file.
+           */
+          export const AGENT_CONFIG_FILES = Object.freeze([
+            '**/.mcp.json',
+            '**/opencode.json',
+            '**/opencode.jsonc',
+            '**/.opencode',
+            '**/.opencode/**',
+            '**/.agents',
+            '**/.agents/skills',
+            '**/.agents/skills/**',
+            '**/.sandcastle',
+            '**/.sandcastle/**',
+          ]);
+          /** Agent instruction files by name, at any depth and in any letter case. */
+          export const INSTRUCTION_FILES = Object.freeze(['**/CLAUDE.md', '**/CLAUDE.local.md', '**/AGENTS.md']);
+
+          /** Unicode NFKC of a pattern. */
+          const nfkc = (text) => text.normalize('NFKC');
+          /**
+           * Unicode NFKC of a path, segment by segment: how every path is compared. The
+           * path is split on `/` before normalising; hasUnsafeSegment catches a segment
+           * whose normal form would add a separator.
+           */
+          const nfkcPath = (path) => path.split('/').map(nfkc).join('/');
+          /** NFKC and lower case: how the built-in paths and their patterns are compared. */
+          const fold = (text) => nfkcPath(text).toLowerCase();
+          const UNSAFE_SEGMENT = /[/\\]|^\.\.?$/;
+          /**
+           * True for a path with a segment whose NFKC form contains `/` or `\` or is
+           * `.` or `..` (U+FF0F fullwidth solidus, U+FF3C fullwidth backslash, U+FF0E
+           * fullwidth full stop, U+2024 one dot leader and the like). After
+           * normalisation such a path would have other segments than it really has, so
+           * no rule can place it. Such a change always needs the label.
+           */
+          export const hasUnsafeSegment = (path) => path.split('/').some((segment) => UNSAFE_SEGMENT.test(nfkc(segment)));
+          const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+          /**
+           * True for a path with a control or line-separator character (U+0000-U+001F,
+           * U+007F-U+009F, U+2028, U+2029). Such a change always needs the label.
+           */
+          export const hasControlChar = (path) => CONTROL.test(path);
+
+          const anyCase = (globs) => {
+            const res = globs.map((glob) => globToRegExp(fold(glob)));
+            return (folded) => res.some((re) => re.test(folded));
+          };
+          const alwaysListed = anyCase(ALWAYS_APPROVAL);
+          const agentListed = anyCase(AGENT_CONFIG_FILES);
+          const instructionNamed = anyCase(INSTRUCTION_FILES);
+
+          /**
+           * Where a folded path lies under its last `.claude` segment: null outside
+           * .claude, otherwise whether it is instruction text (the contents of
+           * .claude/rules/ or CLAUDE.md directly inside .claude/). The last segment
+           * decides, so .claude/rules/.claude/settings.json is not instruction text.
+           */
+          function underClaude(folded) {
+            const parts = folded.split('/');
+            const i = parts.lastIndexOf('.claude');
+            if (i < 0) return null;
+            const rest = parts.slice(i + 1);
+            const rule = rest[0] === 'rules' && rest.length > 1;
+            return { instruction: rule || rest.join('/') === 'claude.md' };
+          }
+
+          /**
+           * True for a path in or at .claude/ at any depth that is not instruction
+           * text: settings, hooks, agents, skills, commands, plugins, anything else,
+           * .claude and .claude/rules themselves as a file or symlink.
+           */
+          export const isClaudeConfig = (path) => underClaude(fold(path))?.instruction === false;
+          /** True for agent config: isClaudeConfig or a path of AGENT_CONFIG_FILES. */
+          export const isAgentConfig = (path) => isClaudeConfig(path) || agentListed(fold(path));
+          /** True for a path of ALWAYS_APPROVAL. */
+          export const isAlwaysApproval = (path) => alwaysListed(fold(path));
+          /** True for a path the Guard protects in every repo, whatever its list says. */
+          export const isBuiltIn = (path) =>
+            hasControlChar(path) || hasUnsafeSegment(path) || isAgentConfig(path) || isAlwaysApproval(path);
+          /**
+           * True for agent instruction text the Guard does not protect by itself:
+           * INSTRUCTION_FILES and the instruction text under .claude/, outside the
+           * built-in paths (.claude/x/CLAUDE.md or .sandcastle/CLAUDE.md are built in).
+           */
+          export const isInstructionFile = (path) => {
+            const folded = fold(path);
+            return (instructionNamed(folded) || underClaude(folded)?.instruction === true) && !isBuiltIn(path);
+          };
           const KEYS = ['immutable', 'never', 'approval', 'shrinkOnly', 'generated'];
           /** Head branch prefix of release-please pull requests. */
           export const RELEASE_BRANCH_PREFIX = 'release-please--';
@@ -956,7 +1266,10 @@ jobs:
           export const DEFAULT_RELEASE_AUTHORS = Object.freeze(['github-actions[bot]']);
           const RELEASE_AUTHORS_KEY = 'releasePleaseAuthors';
 
-          /** Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. */
+          /**
+           * Glob to RegExp: `**` any depth, `*` within one segment, `?` one char. The
+           * dotAll flag makes `**` match every character, a line break included.
+           */
           export function globToRegExp(glob) {
             let re = '';
             for (let i = 0; i < glob.length; i++) {
@@ -979,13 +1292,48 @@ jobs:
                 re += c.replace(/[.+^$()|[\]\\{}]/g, '\\$&');
               }
             }
-            return new RegExp(`^${re}$`);
+            return new RegExp(`^${re}$`, 's');
           }
 
+          /**
+           * Predicate of a path for a glob list of the repo: NFKC on both sides (the
+           * path segment by segment), case kept. The path as git gives it is tried too,
+           * so normalisation only ever adds matches.
+           */
           const matcher = (globs) => {
-            const res = globs.map(globToRegExp);
-            return (path) => res.some((re) => re.test(path));
+            const res = globs.map((glob) => globToRegExp(nfkc(glob)));
+            return (path) => {
+              const normal = nfkcPath(path);
+              return res.some((re) => re.test(normal) || re.test(path));
+            };
           };
+
+          /**
+           * Paths the Guard protects under `config` (from parseConfig): the built-in
+           * paths and the repo's immutable, never, approval, generated and shrinkOnly
+           * paths. Returns a predicate of a path.
+           */
+          export function protectedByGuard(config) {
+            const listed = matcher([
+              ...config.immutable,
+              ...config.never,
+              ...config.approval,
+              ...config.generated,
+              ...config.shrinkOnly.map((entry) => entry.path),
+            ]);
+            return (path) => isBuiltIn(path) || listed(path);
+          }
+
+          /**
+           * Paths the Review check reads in depth: everything the Guard protects under
+           * `config` and agent instruction files, which only the Review watches.
+           * Returns a predicate of a path. The Review check has no list of its own, so
+           * a path the Guard protects cannot be missing here.
+           */
+          export function protectedForReview(config) {
+            const guarded = protectedByGuard(config);
+            return (path) => guarded(path) || isInstructionFile(path);
+          }
 
           /** True for paths parsed as YAML under shrinkOnly. */
           export const isYamlPath = (path) => /\.ya?ml$/i.test(path);
@@ -1021,7 +1369,6 @@ jobs:
               }
               out[key] = value;
             }
-            out.approval = [...ALWAYS_APPROVAL, ...out.approval];
             const authors = raw[RELEASE_AUTHORS_KEY] ?? DEFAULT_RELEASE_AUTHORS;
             if (!Array.isArray(authors) || authors.some((v) => typeof v !== 'string' || v.trim() === '')) {
               throw new Error(`${CONFIG_PATH}: "${RELEASE_AUTHORS_KEY}" must be an array of GitHub logins`);
@@ -1220,19 +1567,19 @@ jobs:
            * `read(path)` returns { before, after } file contents (shrinkOnly only).
            * `yaml` is yamlApi(yaml module) (shrinkOnly .yaml/.yml only).
            * `release` is true for a release pull request (isReleasePullRequest): a
-           * modified `approval` path that is not always protected and changes only its
-           * version (versionOnly) then passes without the label; `read` is called for it.
+           * modified path the repo lists under `approval` that is not built in and
+           * changes only its version (versionOnly) then passes without the label; `read`
+           * is called for it.
            * Returns { blocked, approvable, generated, releaseVersions }: `blocked` fails
            * always, `approvable` fails without the label, `generated` lists paths the
            * caller must verify with the generator check, `releaseVersions` the paths
            * that passed as version-only changes of a release pull request.
            */
           export function evaluate(changes, config, read, yaml, release = false) {
-            const alwaysApproval = matcher(ALWAYS_APPROVAL);
             const is = Object.fromEntries(
               KEYS.filter((key) => key !== 'shrinkOnly').map((key) => [key, matcher(config[key])]),
             );
-            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ re: globToRegExp(path), key }));
+            const shrinkRules = config.shrinkOnly.map(({ path, key }) => ({ is: matcher([path]), key }));
             const blocked = [];
             const approvable = [];
             const generated = [];
@@ -1246,8 +1593,29 @@ jobs:
                 });
                 continue;
               }
-              if (is.approval(path)) {
-                if (release && status === 'M' && !alwaysApproval(path)) {
+              if (hasControlChar(path)) {
+                approvable.push({
+                  path,
+                  message: `${JSON.stringify(path)} (${status}): a path with a control or line-separator character is changed only with a human's decision. Revert the change and use a plain file name.`,
+                });
+                continue;
+              }
+              if (hasUnsafeSegment(path)) {
+                approvable.push({
+                  path,
+                  message: `${JSON.stringify(path)} (${status}): a path with a segment that Unicode normalisation turns into a separator or a dot segment is changed only with a human's decision. Revert the change and use a plain file name.`,
+                });
+                continue;
+              }
+              if (isAgentConfig(path)) {
+                approvable.push({
+                  path,
+                  message: `${path} (${status}): .claude/ outside instruction text (settings, hooks, agent, skill and command definitions and the rest), MCP and opencode config, .agents/skills and the sandbox decide what an agent may run or reach and are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
+                });
+                continue;
+              }
+              if (isAlwaysApproval(path) || is.approval(path)) {
+                if (release && status === 'M' && !isAlwaysApproval(path)) {
                   let ok = false;
                   try {
                     ok = versionOnly(path, read(path));
@@ -1261,7 +1629,7 @@ jobs:
                 }
                 approvable.push({
                   path,
-                  message: `${path} (${status}): CI workflows, the protected-files list, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
+                  message: `${path} (${status}): .github/ (CI workflows, the protected-files list), CODEOWNERS, REVIEW.md, scanner configs and the paths this repo lists under "approval" are changed only with a human's decision. Revert the change and describe what is needed in the issue.`,
                 });
                 continue;
               }
@@ -1283,7 +1651,7 @@ jobs:
                 });
                 continue;
               }
-              const rules = shrinkRules.filter(({ re }) => re.test(path));
+              const rules = shrinkRules.filter((rule) => rule.is(path));
               if (rules.length > 0) {
                 let ok = false;
                 if (status === 'M') {
@@ -1344,7 +1712,7 @@ jobs:
 
           const needsYaml = (changes, config) =>
             changes.some(
-              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => globToRegExp(rule.path).test(path)),
+              ({ path }) => isYamlPath(path) && config.shrinkOnly.some((rule) => matcher([rule.path])(path)),
             );
 
           /**
@@ -1423,6 +1791,10 @@ jobs:
             }
           }
 
+          /** Workflow command text: a path or message cannot start a new command. */
+          const commandData = (text) => String(text).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+          const commandProp = (text) => commandData(text).replace(/:/g, '%3A').replace(/,/g, '%2C');
+
           /** Exit code of the check: blocked paths fail, unapproved paths only wait for a human. */
           export function exitCode(blocked, waiting, base = 'the base') {
             if (blocked > 0) return 1;
@@ -1478,7 +1850,7 @@ jobs:
             const release = isReleasePullRequest(pullRequest, config);
             if (release) {
               console.log(
-                `Release pull request of release-please (${pullRequest.headRef} by ${pullRequest.author}): an "approval" path that changes only its version passes without the label.`,
+                `Release pull request of release-please (${commandData(pullRequest.headRef)} by ${commandData(pullRequest.author)}): a path listed under "approval" that changes only its version passes without the label.`,
               );
             }
             const { blocked, approvable, generated, releaseVersions } = evaluate(
@@ -1492,7 +1864,7 @@ jobs:
               release,
             );
             for (const path of releaseVersions) {
-              console.log(`::notice file=${path}::only the version changes in this release pull request; no label needed.`);
+              console.log(`::notice file=${commandProp(path)}::only the version changes in this release pull request; no label needed.`);
             }
 
             if (generated.length > 0) {
@@ -1517,13 +1889,13 @@ jobs:
               }
             }
 
-            for (const { path, message } of blocked) console.log(`::error file=${path}::${message}`);
+            for (const { path, message } of blocked) console.log(`::error file=${commandProp(path)}::${commandData(message)}`);
             for (const { path, message } of approvable) {
               if (approved) {
-                console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
+                console.log(`::notice file=${commandProp(path)}::approved by label ${APPROVAL_LABEL}: ${commandData(message)}`);
               } else {
                 console.log(
-                  `::warning file=${path}::${message} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+                  `::warning file=${commandProp(path)}::${commandData(message)} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
                 );
               }
             }

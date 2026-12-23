@@ -180,7 +180,30 @@ Seznam cest je v repu aplikace v `.github/protected-files.json`; kontrola ho čt
 | `shrinkOnly` | JSON nebo YAML smí jen ubývat (výjimky). Přidání nebo změna položky potřebuje štítek. Položka je glob (celý soubor) nebo `{ "path": <glob>, "key": <klíč nejvyšší úrovně> }`: jen ubývat smí ten klíč, zbytek souboru se mění volně. Soubory `.yaml`/`.yml` se porovnávají po rozboru parserem (`yaml` 2.9.1, ověřený checksum), takže novou položku neschová komentář, prázdný řádek ani kotva; zdvojený klíč nebo neplatný soubor je změna. | schválí |
 | `generated` | Smazání neprojde; změna projde, jen když projde `generated-check-command`. | nepomůže |
 
-Vždy chráněné (`approval`), i bez souboru se seznamem: `.github/workflows/**`, `.github/actions/**`, `.github/protected-files.json`, `.gitleaks.toml`, `.gitleaksignore`, `.semgrepignore`, `.github/zizmor.yml`, `zizmor.yml`.
+Vždy chráněné (`approval`), i bez souboru se seznamem, jsou jen pojistky (ADR-0001 v `Tempo-Ventures/ci-recipe`). Seznam repa je nemůže uvolnit.
+
+| Co | Cesty |
+|---|---|
+| Celé `.github/` (workflow, akce, skripty volané z workflow, Dependabot, seznam chráněných cest) | `.github/**`; také `.github` nahrazené symlinkem nebo souborem |
+| CODEOWNERS tam, kde ho GitHub čte | `.github/CODEOWNERS`, `CODEOWNERS`, `docs/CODEOWNERS` |
+| Pravidla repa pro kontrolu Review | `REVIEW.md` v kořeni |
+| Konfigurace skenerů | `.gitleaks.toml`, `.gitleaksignore`, `.semgrepignore`, `.semgrep/**`, `.semgrep.yml`, `.semgrep.yaml`, `.github/zizmor.yml`, `.github/zizmor.yaml`, `zizmor.yml`, `zizmor.yaml`; také `.semgrep` nahrazené symlinkem nebo souborem |
+| Co smí agent spustit a kam dosáhne, v libovolné hloubce | celé `.claude/**` kromě textu instrukcí (viz níž), `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.opencode/**`, `.agents/skills/**`, `.sandcastle/**`; také `.claude`, `.claude/rules`, `.opencode`, `.agents`, `.agents/skills` a `.sandcastle` nahrazené symlinkem nebo souborem |
+| Cesta s řídicím znakem nebo oddělovačem řádků (U+0000–U+001F, U+007F–U+009F, U+2028, U+2029) | kdekoli, posuzuje se před seznamem repa; `never` blokuje dál |
+| Cesta se segmentem, který normalizace NFKC změní na oddělovač nebo tečkový segment (obsahuje pak `/` nebo `\`, nebo je `.` či `..`; například U+FF0F, U+FF3C, U+FF0E, U+2024) | kdekoli, posuzuje se před seznamem repa; `never` blokuje dál |
+
+Text instrukcí pro agenty vestavěně chráněný není: `CLAUDE.md`, `CLAUDE.local.md` a `AGENTS.md` kdekoli mimo cesty z tabulky, obsah `.claude/rules/` a `CLAUDE.md` přímo v `.claude/`. O výjimce v `.claude/` rozhoduje poslední `.claude` v cestě, takže chráněné zůstávají `.claude/rules/.claude/settings.json`, `.claude/rules/.mcp.json` i `.claude/x/CLAUDE.md`. Repo, které je chce chránit, je uvede ve svém seznamu:
+
+```json
+{ "approval": ["**/CLAUDE.md", "**/CLAUDE.local.md", "**/AGENTS.md", "**/.claude/rules/**"] }
+```
+
+Porovnávání cest:
+
+- Cesta se nejdřív rozdělí na segmenty podle `/` a normalizuje se každý segment zvlášť, takže normalizace nezmění, z jakých segmentů se cesta skládá, a `*` odpovídá skutečnému segmentu.
+- Cesty i vzory se porovnávají po normalizaci Unicode NFKC. Vestavěné cesty navíc bez ohledu na velikost písmen, takže `.GitHub/workflows/ci.yml`, `.claude/ſettings.json`, `.mcp.jſon` a `.sandcaﬆle/x` jsou chráněné (APFS je při checkoutu zapíše na skutečná jména).
+- Cesty ze seznamu repa se porovnávají s ohledem na velikost písmen.
+- `*` a `**` pokrývají každý znak včetně konce řádku.
 
 Cesty se čtou z `git diff -z`, takže pravidla platí i pro soubory s diakritikou nebo uvozovkami v názvu.
 
@@ -246,7 +269,7 @@ Dependabot je nastavení repa, recept ho nespouští. Šablona `templates/depend
 1. Změna jde přes PR; mergovat smí jen po schválení Honzou.
 2. Merge do `main` je okamžitě účinný ve všech volajících repech. Změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.
 3. Po merge Honza vytvoří tag `vX.Y.Z` na merge commitu jako značku v historii. Verzi, kterou repa používají, tag neurčuje.
-4. Když se změnila kontrola chráněných souborů (`checker/`), runner AIQ dostane novou kopii přes PR do `ai-queue-runner` (`src/vendor/ci-recipe/`).
+4. Kontrola chráněných souborů (`checker/`) má zdroj tady. Runner AIQ si ji čte z `main` tohoto veřejného repa, `Tempo-Ventures/ci-recipe` drží stejnou kopii a jeho self-check shodí každý rozdíl. Změna kontroly jde nejdřív sem, pak stejnou změnou do Tempo receptu.
 
 Kontrola chráněných souborů je v `checker/protected-files.mjs` a do `protected-files.yml` se vkládá příkazem `node scripts/embed-checker.mjs` (reusable workflow si nemůže stáhnout soubory z privátního repa receptu). CI receptu (`self-check.yml`) hlídá, že vložená kopie odpovídá, spouští testy kontroly, actionlint a vlastní Gitleaks, Semgrep a zizmor.
 
