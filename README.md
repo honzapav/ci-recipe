@@ -47,7 +47,7 @@ jobs:
     name: CI
     permissions:
       contents: read
-    uses: honzapav/ci-recipe/.github/workflows/ci.yml@<plný SHA> # v1.0.0
+    uses: honzapav/ci-recipe/.github/workflows/ci.yml@main
     with:
       node-version: '22'
       typecheck-command: pnpm exec tsc -b
@@ -75,10 +75,22 @@ jobs:
       contents: read
       actions: read # jen job Revoke approval: běh workflow na předchozí hlavě PR
       pull-requests: write # jen job Revoke approval
-    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@<plný SHA> # v1.3.0
+    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@main
 ```
 
 Chráněné soubory jsou ve vlastním workflow, aby změna štítku nespouštěla celý build.
+
+Recept se volá vždy na `@main`, bez SHA a bez komentáře verze. Job Workflows (zizmor) shodí CI repa, které recept volá jinak. Audit zizmor `unpinned-uses` volání na `@main` hlásí, proto má repo v `.github/zizmor.yml` výjimku jen pro reusable workflows receptu (zizmor nemá zástupný znak pro cestu uvnitř repa, každý workflow se uvádí zvlášť); ostatní akce zůstávají připnuté na hash:
+
+```yaml
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "honzapav/ci-recipe/.github/workflows/ci.yml": ref-pin
+        "honzapav/ci-recipe/.github/workflows/protected-files.yml": ref-pin
+        "*": hash-pin
+```
 
 Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secrets (Gitleaks)`, `CI / SAST (Semgrep)`, `CI / Workflows (zizmor)`, `Guard / Protected files`. `Guard / Protected files` jako povinná kontrola zastaví jen porušení pravidel, ne chybějící schválení (viz Schválení a jeho odebrání). Názvy jobů v receptu se nemění; repo drží názvy volajících jobů `CI` a `Guard`.
 
@@ -232,8 +244,8 @@ Dependabot je nastavení repa, recept ho nespouští. Šablona `templates/depend
 ## Změna receptu a nové verze
 
 1. Změna jde přes PR; mergovat smí jen po schválení Honzou.
-2. Po merge Honza vytvoří tag `vX.Y.Z` na merge commitu. Tagy jinak nikdo nevytváří.
-3. Repa přejdou na novou verzi změnou SHA a komentáře `# vX.Y.Z` ve svém workflow. Je to změna workflow, takže potřebuje štítek `human-approved`.
+2. Merge do `main` je okamžitě účinný ve všech volajících repech. Změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.
+3. Po merge Honza vytvoří tag `vX.Y.Z` na merge commitu jako značku v historii. Verzi, kterou repa používají, tag neurčuje.
 4. Když se změnila kontrola chráněných souborů (`checker/`), runner AIQ dostane novou kopii přes PR do `ai-queue-runner` (`src/vendor/ci-recipe/`).
 
 Kontrola chráněných souborů je v `checker/protected-files.mjs` a do `protected-files.yml` se vkládá příkazem `node scripts/embed-checker.mjs` (reusable workflow si nemůže stáhnout soubory z privátního repa receptu). CI receptu (`self-check.yml`) hlídá, že vložená kopie odpovídá, spouští testy kontroly, actionlint a vlastní Gitleaks, Semgrep a zizmor.

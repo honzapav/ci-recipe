@@ -539,3 +539,17 @@ jobs:
             exit 0
           fi
           "$RUNNER_TEMP/zizmor" --offline --format=github --min-severity "$MIN_SEVERITY" .github/workflows
+      # The recipe is always called at @main (README, Jak repo recept volá); a pinned
+      # ref would keep the repo on an old recipe without anyone noticing.
+      - name: The CI recipe is called at main
+        run: |
+          if [ ! -d .github/workflows ]; then
+            exit 0
+          fi
+          pinned="$(grep -rnoE 'ci-recipe/\.github/workflows/[A-Za-z0-9_.-]+@[^[:space:]]+' .github/workflows | grep -v '@main$' || true)"
+          if [ -n "$pinned" ]; then
+            while IFS= read -r hit; do
+              echo "::error file=${hit%%:*}::The CI recipe is called at a pinned ref (${hit##*@}); call it at @main."
+            done <<< "$pinned"
+            exit 1
+          fi
