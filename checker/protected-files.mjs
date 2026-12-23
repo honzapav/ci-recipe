@@ -778,7 +778,7 @@ async function main() {
   try {
     config = parseConfig(configText);
   } catch (error) {
-    console.error(`::error file=${CONFIG_PATH}::invalid on the base branch: ${error.message}`);
+    console.error(`::error file=${CONFIG_PATH}::invalid on the base branch: ${commandData(error.message)}`);
     process.exit(2);
   }
 
@@ -819,7 +819,7 @@ async function main() {
         });
       }
     } else {
-      console.log(`Generated copies changed (${generated.join(', ')}); running the generator check.`);
+      console.log(`Generated copies changed (${commandData(generated.join(', '))}); running the generator check.`);
       const run = spawnSync('bash', ['-c', generatedCheck], { stdio: 'inherit' });
       if (run.status !== 0) {
         for (const path of generated) {
@@ -845,6 +845,9 @@ async function main() {
   process.exit(exitCode(blocked.length, approved ? 0 : approvable.length, base));
 }
 
+/** The verdict line of --approval-carries; paths in the reason stay on one line. */
+export const approvalLine = (carries, reason) => `Approval ${carries ? 'kept' : 'revoked'}: ${commandData(reason)}.`;
+
 async function approvalMain() {
   const [base, before, head] = process.argv.slice(3);
   if (!base || !before || !head) {
@@ -852,7 +855,7 @@ async function approvalMain() {
     process.exit(1);
   }
   const { carries, reason } = await approvalCarries(base, before, head);
-  console.log(`Approval ${carries ? 'kept' : 'revoked'}: ${reason}.`);
+  console.log(approvalLine(carries, reason));
   process.exit(carries ? 0 : 1);
 }
 

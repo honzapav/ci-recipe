@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
+  approvalLine,
   WAITING_FOR_APPROVAL,
   exitCode,
   ABSENT,
@@ -1174,4 +1175,11 @@ test('the workflow passes while waiting and an approval carries only from a run 
   assert.match(workflow, /- name: Human approval\n\s+if: \$\{\{ steps\.check\.outputs\.approval != 'waiting' \}\}/);
   assert.match(workflow, /select\(\.name == "Human approval"\)\]\[0\]\.conclusion == "success"/);
   assert.match(workflow, /actions\/runs\/\$\{verdict#ok \}\/jobs/);
+});
+
+test('approvalLine: a path with a line break cannot start a workflow command', () => {
+  const line = approvalLine(false, 'the protected part changed: a\n::set-output name=approval::kept\nb');
+  assert.equal(line.split('\n').length, 1);
+  assert.doesNotMatch(line, /\n::/);
+  assert.match(approvalLine(true, 'same'), /^Approval kept: same\.$/);
 });
