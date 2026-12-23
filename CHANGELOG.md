@@ -2,6 +2,12 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.6.0
+
+- Protected files neshodí PR, kterému chybí jen schválení `human-approved`. Job projde, chráněné cesty hlásí jako varování, souhrn běhu říká „Waiting for human approval“ a krok Human approval se přeskočí. Červená zůstává jen u skutečného nálezu (`never`, `generated`, chyba nastavení). Kontrola chybějícího schválení zůstává na runneru AIQ, který bez schválení PR do chráněné cesty nesloučí.
+- Revoke approval drží schválení po pushi jen z běhu, ve kterém krok Human approval prošel; běh, který jen čekal na člověka, schválení nenese. Běh starší verze receptu bez toho kroku se hodnotí jako dosud.
+- Kontrola vrací kód 3 (`WAITING_FOR_APPROVAL`), když chybí jen schválení; `checker/protected-files.mjs` exportuje `exitCode`.
+
 ## v1.5.0
 
 - Fallow audit: Fallow, který repo instaluje (devDependency `fallow`), má přednost před vstupem `fallow-version`. Výchozí verze pro repo bez něj je 3.57.0 místo 3.28.0, která hlásila na PR všechny nálezy ve změněných souborech, ne jen ty, které PR přidal.

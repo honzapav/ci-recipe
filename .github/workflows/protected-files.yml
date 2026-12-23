@@ -126,7 +126,8 @@ jobs:
           //   node protected-files.mjs <base-ref>
           //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>,
           //        HEAD_REF, PR_AUTHOR, HEAD_REPO, REPO (the release pull request exception)
-          // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
+          // Exit: 0 pass, 1 findings, 2 setup error, 3 only the human approval is missing
+          // (WAITING_FOR_APPROVAL: the job passes and its Human approval step is skipped). Only dependency: the yaml package,
           // loaded when a YAML file under shrinkOnly changes.
           //
           //   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
@@ -136,6 +137,9 @@ jobs:
           import { pathToFileURL } from 'node:url';
 
           export const APPROVAL_LABEL = 'human-approved';
+          // Exit code of a pull request that only waits for a human: nothing blocked, the
+          // label is missing. Not a failure of the change, so the job passes (see the workflow).
+          export const WAITING_FOR_APPROVAL = 3;
           /** Content marker of a protected path that the commit does not have. */
           export const DELETED = 'deleted';
           /** Content marker of a protected path that the merge base does not have. */
@@ -625,6 +629,17 @@ jobs:
             }
           }
 
+          /** Exit code of the check: blocked paths fail, unapproved paths only wait for a human. */
+          export function exitCode(blocked, waiting, base = 'the base') {
+            if (blocked > 0) return 1;
+            if (waiting > 0) {
+              console.log(`Protected files: nothing blocked against ${base}, waiting for human approval (label ${APPROVAL_LABEL}).`);
+              return WAITING_FOR_APPROVAL;
+            }
+            console.log(`Protected files: nothing blocked against ${base}.`);
+            return 0;
+          }
+
           async function main() {
             const base = process.argv[2];
             if (!base) {
@@ -714,13 +729,11 @@ jobs:
                 console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
               } else {
                 console.log(
-                  `::error file=${path}::${message} If a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+                  `::warning file=${path}::${message} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
                 );
               }
             }
-            const failed = blocked.length + (approved ? 0 : approvable.length);
-            if (failed === 0) console.log(`Protected files: nothing blocked against ${base}.`);
-            process.exit(failed === 0 ? 0 : 1);
+            process.exit(exitCode(blocked.length, approved ? 0 : approvable.length, base));
           }
 
           async function approvalMain() {
@@ -777,9 +790,26 @@ jobs:
               if .total_count > (.workflow_runs | length) then "no" else
                 [.workflow_runs[] | select(.path == $wf and .head_branch == $branch and .head_repository.full_name == $repo)]
                 | max_by(.id)
-                | if . != null and .status == "completed" and .conclusion == "success" then "ok" else "no" end
-              end' <<< "$runs")" || [ "$verdict" != ok ]; then
+                | if . != null and .status == "completed" and .conclusion == "success" then "ok \(.id)" else "no" end
+              end' <<< "$runs")" || [[ "$verdict" != "ok "* ]]; then
               echo "The latest run of $wf on the previous head $BEFORE did not pass, so the approval did not hold there or was not judged."
+              return 1
+            fi
+            # A run that passed while waiting for a human approved nothing: its Human
+            # approval step was skipped. A run of a recipe without that step passed
+            # only with the approval.
+            local jobs
+            if ! jobs="$(gh api "repos/$REPO/actions/runs/${verdict#ok }/jobs?per_page=100")"; then
+              echo "The jobs of the run on $BEFORE cannot be read."
+              return 1
+            fi
+            if [ "$(jq -r '
+              [.jobs[] | select(.name | endswith("Protected files"))] | max_by(.id)
+              | if . == null then "no"
+                elif ([.steps[]? | select(.name == "Human approval")] | length) == 0 then (if .conclusion == "success" then "ok" else "no" end)
+                elif ([.steps[] | select(.name == "Human approval")][0].conclusion == "success") then "ok"
+                else "no" end' <<< "$jobs")" != ok ]; then
+              echo "The run on the previous head $BEFORE passed without the approval (waiting for a human), so there is no approval to carry over."
               return 1
             fi
             # Only the checker's explicit answer keeps the approval, not a bare exit code.
@@ -823,6 +853,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/node_modules/yaml"
           tar -xzf "$archive" -C "$RUNNER_TEMP/node_modules/yaml" --strip-components=1
       - name: Check protected files against the base
+        id: check
         env:
           BASE_REF: ${{ github.base_ref }}
           GENERATED_CHECK: ${{ inputs.generated-check-command }}
@@ -889,7 +920,8 @@ jobs:
           //   node protected-files.mjs <base-ref>
           //   env: HUMAN_APPROVED=1|0, GENERATED_CHECK=<shell command>,
           //        HEAD_REF, PR_AUTHOR, HEAD_REPO, REPO (the release pull request exception)
-          // Exit: 0 pass, 1 findings, 2 setup error. Only dependency: the yaml package,
+          // Exit: 0 pass, 1 findings, 2 setup error, 3 only the human approval is missing
+          // (WAITING_FOR_APPROVAL: the job passes and its Human approval step is skipped). Only dependency: the yaml package,
           // loaded when a YAML file under shrinkOnly changes.
           //
           //   node protected-files.mjs --approval-carries <base-ref> <before-sha> <head-sha>
@@ -899,6 +931,9 @@ jobs:
           import { pathToFileURL } from 'node:url';
 
           export const APPROVAL_LABEL = 'human-approved';
+          // Exit code of a pull request that only waits for a human: nothing blocked, the
+          // label is missing. Not a failure of the change, so the job passes (see the workflow).
+          export const WAITING_FOR_APPROVAL = 3;
           /** Content marker of a protected path that the commit does not have. */
           export const DELETED = 'deleted';
           /** Content marker of a protected path that the merge base does not have. */
@@ -1388,6 +1423,17 @@ jobs:
             }
           }
 
+          /** Exit code of the check: blocked paths fail, unapproved paths only wait for a human. */
+          export function exitCode(blocked, waiting, base = 'the base') {
+            if (blocked > 0) return 1;
+            if (waiting > 0) {
+              console.log(`Protected files: nothing blocked against ${base}, waiting for human approval (label ${APPROVAL_LABEL}).`);
+              return WAITING_FOR_APPROVAL;
+            }
+            console.log(`Protected files: nothing blocked against ${base}.`);
+            return 0;
+          }
+
           async function main() {
             const base = process.argv[2];
             if (!base) {
@@ -1477,13 +1523,11 @@ jobs:
                 console.log(`::notice file=${path}::approved by label ${APPROVAL_LABEL}: ${message}`);
               } else {
                 console.log(
-                  `::error file=${path}::${message} If a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
+                  `::warning file=${path}::${message} Waiting for human approval: if a human decided this change, they add the pull request label ${APPROVAL_LABEL}.`,
                 );
               }
             }
-            const failed = blocked.length + (approved ? 0 : approvable.length);
-            if (failed === 0) console.log(`Protected files: nothing blocked against ${base}.`);
-            process.exit(failed === 0 ? 0 : 1);
+            process.exit(exitCode(blocked.length, approved ? 0 : approvable.length, base));
           }
 
           async function approvalMain() {
@@ -1501,4 +1545,20 @@ jobs:
             await (process.argv[2] === '--approval-carries' ? approvalMain() : main());
           }
           CHECKER
-          node "$RUNNER_TEMP/protected-files.mjs" "origin/$BASE_REF"
+          # Exit 3: nothing blocked, only the human approval is missing. That is not
+          # a failure of the change: the job passes and Human approval is skipped.
+          code=0
+          node "$RUNNER_TEMP/protected-files.mjs" "origin/$BASE_REF" || code=$?
+          if [ "$code" -eq 3 ]; then
+            echo "approval=waiting" >> "$GITHUB_OUTPUT"
+            echo "### Waiting for human approval" >> "$GITHUB_STEP_SUMMARY"
+            echo "The pull request changes protected files. A human approves it with the label \`human-approved\`." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$code"
+      # Runs only when nothing waits for a human. Revoke approval on the next push
+      # reads the conclusion of this step, not of the job: a job that passed while
+      # waiting does not carry an approval.
+      - name: Human approval
+        if: ${{ steps.check.outputs.approval != 'waiting' }}
+        run: echo "Protected files approved or not changed."
