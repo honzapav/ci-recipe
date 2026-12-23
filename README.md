@@ -80,7 +80,7 @@ jobs:
 
 Chráněné soubory jsou ve vlastním workflow, aby změna štítku nespouštěla celý build.
 
-Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secrets (Gitleaks)`, `CI / SAST (Semgrep)`, `CI / Workflows (zizmor)`, `Guard / Protected files`. Názvy jobů v receptu se nemění; repo drží názvy volajících jobů `CI` a `Guard`.
+Názvy checků pro budoucí povinné kontroly: `CI / Build and test`, `CI / Secrets (Gitleaks)`, `CI / SAST (Semgrep)`, `CI / Workflows (zizmor)`, `Guard / Protected files`. `Guard / Protected files` jako povinná kontrola zastaví jen porušení pravidel, ne chybějící schválení (viz Schválení a jeho odebrání). Názvy jobů v receptu se nemění; repo drží názvy volajících jobů `CI` a `Guard`.
 
 ### Vstupy `ci.yml`
 
