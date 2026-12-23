@@ -15,6 +15,10 @@ name: Protected files
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Runner of both jobs. Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        type: string
+        default: ''
       generated-check-command:
         description: Shell command that exits 0 when every path listed under "generated" matches its generator output. Runs in the PR checkout without installed dependencies.
         type: string
@@ -45,7 +49,7 @@ jobs:
   revoke-approval:
     name: Revoke approval
     if: github.event_name == 'pull_request' && (github.event.action == 'synchronize' || github.event.action == 'reopened') && contains(github.event.pull_request.labels.*.name, 'human-approved')
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest') }}
     permissions:
       contents: read
       actions: read # the result of this workflow on the previous head
@@ -1017,7 +1021,7 @@ jobs:
     needs: revoke-approval
     # Runs also when the revoke job was skipped or failed (then nothing is approved after a push).
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest') }}
     permissions:
       contents: read
     steps:

@@ -1,0 +1,7 @@
+# Every action is pinned to a commit hash, whatever the default of the zizmor
+# version is. The one exception is an inline ignore in guard.yml (ADR-0002).
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin

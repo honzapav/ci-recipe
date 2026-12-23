@@ -1,0 +1,30 @@
+# Guard of the recipe itself: every pull request here needs the label
+# `human-approved` (.github/protected-files.json lists every path), because
+# callers run the recipe from main (docs/adr/0002-volajici-na-main.md).
+# The check is called at main like every caller does, not from the pull request:
+# the checker that judges a pull request is the merged one, not the one it brings.
+name: Protected files
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions: {}
+
+# Label events have a group of their own, so they never cancel the run after a push,
+# which decides whether the approval is revoked. They run one after another, in the
+# order of the label changes; a newer push cancels the run of the older push.
+concurrency:
+  group: protected-files-${{ github.ref }}${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && '-label' || '' }}
+  cancel-in-progress: ${{ github.event.action != 'labeled' && github.event.action != 'unlabeled' }}
+
+jobs:
+  guard:
+    name: Guard
+    # Pull requests belong to the source; the mirror changes only by mirroring (docs/adr/0003-zrcadlo-v-tempu.md).
+    if: github.repository == 'honzapav/ci-recipe'
+    permissions:
+      contents: read
+      actions: read # only the Revoke approval job: the workflow run on the previous head
+      pull-requests: write # only the Revoke approval job
+    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@main # zizmor: ignore[unpinned-uses] ADR-0002: the merged checker judges the pull request

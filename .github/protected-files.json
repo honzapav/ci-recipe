@@ -1,0 +1,4 @@
+{
+  "$comment": "Every path of this repo needs the owner's approval (label human-approved): callers run the recipe from main, so a merge here is live in every calling repo at once (docs/adr/0002-volajici-na-main.md).",
+  "approval": ["**", "**/*"]
+}

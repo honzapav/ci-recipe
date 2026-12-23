@@ -20,6 +20,14 @@ name: CI recipe
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Runner of the Build and test job. Empty: ubicloud-standard-4 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        type: string
+        default: ''
+      runner-small:
+        description: Runner of the scan jobs (Gitleaks, Semgrep, zizmor). Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        type: string
+        default: ''
       build-and-test:
         description: Run the Node.js job (install, Biome, typecheck, tests, build, Fallow, Oxlint). Off for repos in another language.
         type: boolean
@@ -128,6 +136,14 @@ on:
         description: Gitleaks over the full history and Semgrep over the whole repo. Reports findings without failing. For a workflow_dispatch or schedule caller, not for push or pull_request.
         type: boolean
         default: false
+      reuse-pr-result:
+        description: On a push to the default branch, skip the Build and test steps when a pull request run of the same workflow already passed Build and test on the same tree. The job still runs and ends success. Needs `actions read` from the caller.
+        type: boolean
+        default: true
+      reuse-workflow:
+        description: Workflow file whose pull request runs count for reuse, for example .github/workflows/ci.yml. Empty = the calling workflow. For a caller that never runs on pull requests (a deploy gate) and passes the same build inputs as that workflow.
+        type: string
+        default: ''
 
 permissions: {}
 
@@ -142,17 +158,82 @@ jobs:
   build-and-test:
     name: Build and test
     if: inputs.build-and-test
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-4' || 'ubuntu-latest') }}
     permissions:
       contents: read
+      # Reuse check: reads pull request runs and their jobs.
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
+      # On a push to the default branch, the steps below are skipped when a
+      # pull request run already passed Build and test on exactly this tree.
+      # Every fact comes from GitHub, none from what a run reported about
+      # itself: the run's head tree, head repository and job conclusion, and
+      # the commit the default branch pointed to before this push. That
+      # commit must be an ancestor of the run's head; every earlier base is
+      # then one too, so the tested merge commit had the head's tree (GitHub
+      # drops the run's pull request link after the merge, so the base the run
+      # used is not available). The same tree means the same
+      # workflow files as on the default branch now, so the run executed
+      # the definitions that are already merged. No match, or any error
+      # (API, permissions, unexpected data): the full job runs.
+      - name: Reuse the result of the same tree
+        id: reuse
+        if: >-
+          inputs.reuse-pr-result && github.event_name == 'push'
+          && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REUSE_WORKFLOW: ${{ inputs.reuse-workflow }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BEFORE" =~ ^[0-9a-f]{40}$ ]] || [ "$BEFORE" = 0000000000000000000000000000000000000000 ]; then
+            echo "::notice::Reuse: no previous commit of the branch, running the full job"
+            exit 0
+          fi
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if [ -n "$REUSE_WORKFLOW" ]; then
+            wf="$REUSE_WORKFLOW"
+          else
+            wf="${WORKFLOW_REF#"$REPO"/}"
+            wf="${wf%%@*}"
+          fi
+          if ! [[ "$wf" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]]; then
+            echo "::notice::Reuse: unexpected workflow path, running the full job"
+            exit 0
+          fi
+          runs="$(gh api "repos/$REPO/actions/workflows/${wf##*/}/runs?event=pull_request&status=success&per_page=50")"
+          candidates="$(jq -r --arg repo "$REPO" --arg tree "$tree" --arg wf "$wf" '
+            .workflow_runs[]
+            | select(.head_repository.full_name == $repo and .path == $wf and .head_commit.tree_id == $tree)
+            | [.id, .head_sha, .html_url] | @tsv' <<< "$runs")"
+          while IFS=$'\t' read -r id head url; do
+            [ -n "$id" ] || continue
+            [[ "$id" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]] || continue
+            status="$(gh api "repos/$REPO/compare/$BEFORE...$head" -q .status)"
+            [ "$status" = ahead ] || [ "$status" = identical ] || continue
+            jobs="$(gh api "repos/$REPO/actions/runs/$id/jobs?filter=latest&per_page=100")"
+            verdict="$(jq -r '
+              [.jobs[] | select(.name == "Build and test" or (.name | endswith(" / Build and test")))]
+              | if length > 0 and all(.conclusion == "success") then "ok" else "no" end' <<< "$jobs")"
+            [ "$verdict" = ok ] || continue
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Build and test skipped: tree $tree already passed in $url" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          done <<< "$candidates"
+          echo "No pull request run passed Build and test on tree $tree; running the full job"
+
       - name: Detect the package manager
         id: pm
+        if: steps.reuse.outputs.hit != 'true'
         run: |
           if [ -f pnpm-lock.yaml ]; then
             echo "pm=pnpm" >> "$GITHUB_OUTPUT"
@@ -163,12 +244,13 @@ jobs:
             exit 1
           fi
 
-      - if: steps.pm.outputs.pm == 'pnpm'
+      - if: steps.pm.outputs.pm == 'pnpm' && steps.reuse.outputs.hit != 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ inputs.pnpm-version }}
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - if: steps.reuse.outputs.hit != 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
           package-manager-cache: false
@@ -176,6 +258,7 @@ jobs:
           cache-dependency-path: ${{ inputs.cache-dependency-path }}
 
       - name: Install
+        if: steps.reuse.outputs.hit != 'true'
         env:
           PM: ${{ steps.pm.outputs.pm }}
           INSTALL_COMMAND: ${{ inputs.install-command }}
@@ -190,6 +273,7 @@ jobs:
 
       # Typecheck, Tests and Build share this: COMMAND skip/auto/<shell command>.
       - name: Prepare the script runner
+        if: steps.reuse.outputs.hit != 'true'
         run: |
           cat > "$RUNNER_TEMP/run-script.sh" <<'RUNSCRIPT'
           set -euo pipefail
@@ -211,7 +295,7 @@ jobs:
           RUNSCRIPT
 
       - name: Biome
-        if: inputs.biome
+        if: inputs.biome && steps.reuse.outputs.hit != 'true'
         env:
           SCOPE: ${{ inputs.biome-scope }}
           LINT_ALL: ${{ inputs.biome-lint-all }}
@@ -246,6 +330,7 @@ jobs:
           esac
 
       - name: Typecheck
+        if: steps.reuse.outputs.hit != 'true'
         env:
           PM: ${{ steps.pm.outputs.pm }}
           COMMAND: ${{ inputs.typecheck-command }}
@@ -253,6 +338,7 @@ jobs:
         run: bash "$RUNNER_TEMP/run-script.sh"
 
       - name: Tests
+        if: steps.reuse.outputs.hit != 'true'
         env:
           PM: ${{ steps.pm.outputs.pm }}
           COMMAND: ${{ inputs.test-command }}
@@ -260,6 +346,7 @@ jobs:
         run: bash "$RUNNER_TEMP/run-script.sh"
 
       - name: Build
+        if: steps.reuse.outputs.hit != 'true'
         env:
           PM: ${{ steps.pm.outputs.pm }}
           COMMAND: ${{ inputs.build-command }}
@@ -267,7 +354,7 @@ jobs:
         run: bash "$RUNNER_TEMP/run-script.sh"
 
       - name: Oxlint (type-aware)
-        if: inputs.oxlint && hashFiles('.oxlintrc.json') != ''
+        if: inputs.oxlint && hashFiles('.oxlintrc.json') != '' && steps.reuse.outputs.hit != 'true'
         env:
           OXLINT_VERSION: ${{ inputs.oxlint-version }}
           TSGOLINT_VERSION: ${{ inputs.oxlint-tsgolint-version }}
@@ -279,13 +366,13 @@ jobs:
             npx -y -p "oxlint@$OXLINT_VERSION" -p "oxlint-tsgolint@$TSGOLINT_VERSION" oxlint --type-aware -c .oxlintrc.json
           fi
 
-      # Fails only on dead code, complexity or duplication the PR introduces.
+      # Fails only on dead code, complexity or duplication the PR introduces. Fallow the repo
+      # installs wins, so the audit in CI is the same as the local one; otherwise the input version.
       - name: Fallow audit
         if: inputs.fallow && github.event_name == 'pull_request'
         env:
           FALLOW_VERSION: ${{ inputs.fallow-version }}
           BASE_REF: ${{ github.base_ref }}
-        # Fallow the repo installs wins, so the audit in CI is the same as the local one.
         run: |
           if [ -x node_modules/.bin/fallow ]; then
             node_modules/.bin/fallow audit --base "origin/$BASE_REF"
@@ -297,7 +384,7 @@ jobs:
   gitleaks:
     name: Secrets (Gitleaks)
     if: inputs.gitleaks
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner-small || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest') }}
     permissions:
       contents: read
     steps:
@@ -406,7 +493,7 @@ jobs:
   semgrep:
     name: SAST (Semgrep)
     if: inputs.semgrep
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner-small || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest') }}
     permissions:
       contents: read
     steps:
@@ -515,7 +602,7 @@ jobs:
   zizmor:
     name: Workflows (zizmor)
     if: inputs.zizmor
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner-small || (github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest') }}
     permissions:
       contents: read
     steps:
