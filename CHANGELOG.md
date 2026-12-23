@@ -2,6 +2,12 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v1.7.0
+
+- Repa volají recept vždy na `@main`, bez SHA. Merge do `main` je okamžitě účinný ve všech volajících repech; změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.
+- Job Workflows (zizmor) shodí CI repa, které volá recept na jiném odkazu než `@main`.
+- Repo potřebuje v `.github/zizmor.yml` výjimku `ref-pin` pro reusable workflows receptu (README, Jak repo recept volá).
+
 ## v1.6.0
 
 - Protected files neshodí PR, kterému chybí jen schválení `human-approved`. Job projde, chráněné cesty hlásí jako varování, souhrn běhu říká „Waiting for human approval“ a krok Human approval se přeskočí. Červená zůstává jen u skutečného nálezu (`never`, `generated`, chyba nastavení). Protected files proto není brána sloučení; sloučení bez schválení hlídá runner AIQ.
