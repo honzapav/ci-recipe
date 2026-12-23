@@ -18,7 +18,7 @@ concurrency:
 jobs:
   mirror:
     name: Mirror the source
-    if: github.repository == 'Tempo-Ventures/ci-recipe'
+    if: github.repository == 'Tempo-Ventures/ci-recipe' && github.ref == 'refs/heads/main'
     runs-on: ${{ github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -33,6 +33,7 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           token: ${{ secrets.MIRROR_TOKEN }}
           persist-credentials: true # zizmor: ignore[artipacked] the next step pushes the mirrored tree
       - name: Copy the tree of the source
