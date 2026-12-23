@@ -26,7 +26,7 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: Runner of the job. Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        description: 'Runner of the job. Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.'
         type: string
         default: ''
       model:

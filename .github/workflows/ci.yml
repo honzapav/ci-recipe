@@ -21,11 +21,11 @@ on:
   workflow_call:
     inputs:
       runner:
-        description: Runner of the Build and test job. Empty: ubicloud-standard-4 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        description: 'Runner of the Build and test job. Empty: ubicloud-standard-4 in Tempo-Ventures repos, ubuntu-latest elsewhere.'
         type: string
         default: ''
       runner-small:
-        description: Runner of the scan jobs (Gitleaks, Semgrep, zizmor). Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.
+        description: 'Runner of the scan jobs (Gitleaks, Semgrep, zizmor). Empty: ubicloud-standard-2 in Tempo-Ventures repos, ubuntu-latest elsewhere.'
         type: string
         default: ''
       build-and-test:
