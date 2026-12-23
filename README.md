@@ -213,6 +213,8 @@ Znovuotevření PR štítek odebere vždy. Po odebrání člověk změnu posoud�
 
 Stejnou definici chráněné části používá runner AIQ (`honzapav/ai-queue-runner`, ADR-0010) pro schválení commit statusem. Definice se v receptu a v runneru mění společně.
 
+Protected files není brána sloučení: PR, který čeká na schválení, projde zeleně. Sloučení bez schválení hlídá runner AIQ (krok chráněných cest), ne povinná kontrola v GitHubu. Kdo slučuje mimo runner, schválení ověří sám.
+
 Protected files čeká na Revoke approval a řídí se jeho rozhodnutím, takže check a štítek si odpovídají. Revoke approval nespouští kód z PR; čte objekty gitu a běhy workflow z API, u běhu na předchozí hlavě i výsledek kroku Human approval. Volající job potřebuje `actions: read`.
 
 ## Výjimky z nálezů

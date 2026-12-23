@@ -4,7 +4,7 @@ Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
 ## v1.6.0
 
-- Protected files neshodí PR, kterému chybí jen schválení `human-approved`. Job projde, chráněné cesty hlásí jako varování, souhrn běhu říká „Waiting for human approval“ a krok Human approval se přeskočí. Červená zůstává jen u skutečného nálezu (`never`, `generated`, chyba nastavení). Kontrola chybějícího schválení zůstává na runneru AIQ, který bez schválení PR do chráněné cesty nesloučí.
+- Protected files neshodí PR, kterému chybí jen schválení `human-approved`. Job projde, chráněné cesty hlásí jako varování, souhrn běhu říká „Waiting for human approval“ a krok Human approval se přeskočí. Červená zůstává jen u skutečného nálezu (`never`, `generated`, chyba nastavení). Protected files proto není brána sloučení; sloučení bez schválení hlídá runner AIQ.
 - Revoke approval drží schválení po pushi jen z běhu, ve kterém krok Human approval prošel; běh, který jen čekal na člověka, schválení nenese. Běh starší verze receptu bez toho kroku se hodnotí jako dosud.
 - Kontrola vrací kód 3 (`WAITING_FOR_APPROVAL`), když chybí jen schválení; `checker/protected-files.mjs` exportuje `exitCode`.
 
