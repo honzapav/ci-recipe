@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
+  approvalLine,
   WAITING_FOR_APPROVAL,
   exitCode,
   ABSENT,
@@ -14,7 +15,13 @@ import {
   evaluate,
   fingerprint,
   fingerprintAt,
+  hasControlChar,
+  hasUnsafeSegment,
+  isAgentConfig,
+  isInstructionFile,
   isReleasePullRequest,
+  protectedByGuard,
+  protectedForReview,
   sameFingerprint,
   versionOnly,
   yamlApi,
@@ -41,13 +48,500 @@ test('globs', () => {
   assert.ok(!globToRegExp('a.json').test('aXjson'));
 });
 
-test('workflows and the config are always protected, adding included', () => {
-  const r = run('A\t.github/workflows/new.yml\nM\t.github/protected-files.json\nM\tsrc/a.ts');
-  assert.deepEqual(
-    r.approvable.map((f) => f.path),
-    ['.github/workflows/new.yml', '.github/protected-files.json'],
+test('globs match every character, line breaks included', () => {
+  for (const name of ['a\nb.md', 'a\rb.md', 'a\u2028b.md', 'a\u2029b.md']) {
+    assert.ok(globToRegExp('**').test(`docs/${name}`), JSON.stringify(name));
+    assert.ok(globToRegExp('docs/**').test(`docs/x/${name}`), JSON.stringify(name));
+    assert.ok(globToRegExp('docs/*.md').test(`docs/${name}`), JSON.stringify(name));
+    assert.ok(globToRegExp('**/*.md').test(`a\n/${name}`), JSON.stringify(name));
+  }
+  assert.ok(globToRegExp('docs/a?b.md').test('docs/a\nb.md'));
+});
+
+test('all of .github is always protected, adding included, in any letter case', () => {
+  const paths = [
+    '.github/workflows/new.yml',
+    '.github/protected-files.json',
+    '.github/actions/setup/action.yml',
+    '.github/dependabot.yml',
+    '.github/scripts/release.mjs',
+    '.github/zizmor.yml',
+    '.github/zizmor.yaml',
+    '.github/CODEOWNERS',
+    '.github',
+    '.GitHub/workflows/ci.yml',
+    '.GITHUB/Protected-Files.json',
+  ];
+  for (const status of ['A', 'M', 'D']) {
+    const r = run([...paths.map((p) => `${status}\t${p}`), 'M\tsrc/a.ts', 'M\tsrc/.github/a.yml', 'M\tdocs/github/a.md'].join('\n'));
+    assert.deepEqual(r.approvable.map((f) => f.path), paths, status);
+    assert.equal(r.blocked.length, 0);
+  }
+});
+
+test('CODEOWNERS is protected where GitHub reads it, nowhere else', () => {
+  const r = run(
+    [
+      'M\t.github/CODEOWNERS',
+      'A\tCODEOWNERS',
+      'D\tdocs/CODEOWNERS',
+      'M\tcodeowners',
+      'M\tDocs/CodeOwners',
+      'A\tpackages/api/CODEOWNERS',
+      'M\tdocs/CODEOWNERS.md',
+    ].join('\n'),
   );
+  assert.deepEqual(r.approvable.map((f) => f.path), ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS', 'codeowners', 'Docs/CodeOwners']);
+  assert.match(r.approvable[0].message, /CODEOWNERS/);
   assert.equal(r.blocked.length, 0);
+});
+
+test('scanner configs and the repo rules of the Review are always protected', () => {
+  const paths = [
+    '.gitleaks.toml',
+    '.gitleaksignore',
+    '.semgrepignore',
+    '.semgrep/rules/a.yml',
+    '.semgrep',
+    '.semgrep.yml',
+    '.semgrep.yaml',
+    'zizmor.yml',
+    'zizmor.yaml',
+    'REVIEW.md',
+    'review.md',
+    '.Gitleaks.TOML',
+    'Zizmor.YAML',
+  ];
+  const free = ['docs/REVIEW.md', 'packages/api/REVIEW.md', 'src/zizmor.yml', 'src/.semgrep.yml', 'src/.semgrep/a.yml', 'REVIEW.md.bak', '.semgrep.yml.bak'];
+  const r = run([...paths, ...free].map((p) => `M\t${p}`).join('\n'));
+  assert.deepEqual(r.approvable.map((f) => f.path), paths);
+});
+
+const AGENT_CONFIG_KEPT = [
+  // settings, at any depth and in any letter case
+  '.claude/settings.json',
+  '.claude/settings.local.json',
+  'apps/web/.claude/settings.json',
+  'a/b/c/.claude/settings.local.json',
+  '.Claude/Settings.JSON',
+  // hooks
+  '.claude/hooks/pre-tool.sh',
+  '.claude/hooks/lib/deep/util.mjs',
+  'packages/api/.claude/hooks/guard.py',
+  '.CLAUDE/HOOKS/a.sh',
+  '.claude/hooks',
+  // agent, skill and command definitions carry tool grants and hooks
+  '.claude/agents/reviewer.md',
+  'apps/web/.claude/agents/team/qa.md',
+  '.claude/Agents/Reviewer.md',
+  '.claude/skills/deploy/SKILL.md',
+  '.claude/skills/deploy/scripts/run.sh',
+  'pkg/.claude/skills/x/SKILL.md',
+  '.claude/SKILLS/x/skill.md',
+  '.claude/commands/ship.md',
+  'pkg/.claude/commands/db/reset.md',
+  '.claude/Commands/Ship.md',
+  '.claude/agents',
+  '.claude/skills',
+  '.claude/commands',
+  // the rest of .claude/: plugins, scheduled tasks, output styles, anything
+  '.claude/plugins/a/plugin.json',
+  '.claude/scheduled_tasks.json',
+  '.claude/launch.json',
+  '.claude/output-styles/terse.md',
+  '.claude/notes.md',
+  '.claude/settings.json.bak',
+  '.claude/settings/a.json',
+  '.claude/mysettings.json',
+  '.claude/hooks.md',
+  'a/b/.claude/workflows/x.js',
+  // a .claude symlink or file
+  '.claude',
+  'pkg/.claude',
+  // the exception for instruction text is decided by the last .claude segment
+  '.claude/rules',
+  'pkg/.claude/rules',
+  '.claude/Rules',
+  '.claude/rules/.claude/settings.json',
+  '.claude/rules/.claude',
+  '.claude/rules/x/.claude/hooks/a.sh',
+  '.claude/rules/.mcp.json',
+  '.claude/rules/a/.mcp.json',
+  '.claude/rules/opencode.json',
+  '.claude/rules/.sandcastle/Dockerfile',
+  '.claude/x/CLAUDE.md',
+  '.claude/skills/x/CLAUDE.md',
+  '.claude/x/AGENTS.md',
+  '.claude/CLAUDE.local.md',
+  '.claude/AGENTS.md',
+  '.claude/.claude/x.md',
+  // MCP
+  '.mcp.json',
+  'apps/web/.mcp.json',
+  '.claude/.mcp.json',
+  '.MCP.json',
+  // opencode
+  'opencode.json',
+  'opencode.jsonc',
+  'packages/api/opencode.json',
+  'OpenCode.json',
+  '.opencode/agent/build.md',
+  'apps/web/.opencode/plugin/a/b.ts',
+  '.OpenCode/command/x.md',
+  '.opencode',
+  '.opencode/AGENTS.md',
+  // skills opencode loads from .agents/skills, with bundled scripts
+  '.agents/skills/deploy/SKILL.md',
+  '.agents/skills/deploy/scripts/run.sh',
+  'apps/web/.agents/skills/x/SKILL.md',
+  '.Agents/Skills/x/skill.md',
+  '.agents/skills/x/AGENTS.md',
+  '.agents/skills/x/CLAUDE.md',
+  '.agents/skills',
+  'pkg/.agents/skills',
+  '.agents',
+  'pkg/.agents',
+  // sandbox
+  '.sandcastle/Dockerfile',
+  '.sandcastle/prompts/deep/plan.md',
+  'pkg/.sandcastle/main.ts',
+  '.Sandcastle/Dockerfile',
+  '.sandcastle',
+  '.sandcastle/CLAUDE.md',
+];
+
+const INSTRUCTIONS_RELEASED = [
+  'CLAUDE.md',
+  'packages/api/CLAUDE.md',
+  'a/b/c/CLAUDE.md',
+  'claude.md',
+  'CLAUDE.local.md',
+  'apps/web/CLAUDE.local.md',
+  'claude.LOCAL.md',
+  'AGENTS.md',
+  'packages/api/AGENTS.md',
+  'agents.md',
+  '.claude/CLAUDE.md',
+  'apps/web/.claude/CLAUDE.md',
+  '.Claude/claude.MD',
+  '.claude/rules/proposals.md',
+  '.claude/rules/api/deep/style.md',
+  'apps/web/.claude/rules/a.md',
+  '.Claude/Rules/a.md',
+  '.claude/rules/hooks/a.md',
+  '.claude/rules/skills/a.md',
+  '.claude/rules/settings.json',
+  '.claude/rules/.claude/rules/a.md',
+  '.claude/rules/.claude/CLAUDE.md',
+];
+
+const NEVER_AGENT_CONFIG = [
+  'docs/CLAUDE.md.bak',
+  'src/claude.ts',
+  'src/.claudex/a.md',
+  'src/x.claude/settings.json',
+  'docs/claude/settings.json',
+  'docs/claude/hooks/a.sh',
+  'src/hooks/use-cart.ts',
+  'src/agents/planner.ts',
+  'src/skills/a.ts',
+  'src/commands/ship.ts',
+  'src/rules/a.md',
+  'mcp.json',
+  'src/.mcp.json.example',
+  'opencode.json.bak',
+  'src/opencode.ts',
+  'src/opencode/a.ts',
+  'docs/sandcastle/a.md',
+  '.agents/notes.md',
+  '.agents/rules/a.md',
+  '.agents/skills.md',
+  '.agents/skillsx/a.md',
+  'agents/skills/a.md',
+  'src/.agentsx/skills/a.md',
+  'docs/skills/a.md',
+  'src/.sandcastles/a.ts',
+];
+
+test('agent execution and permission config always needs the label, at any depth and letter case', () => {
+  for (const status of ['A', 'M', 'D']) {
+    const r = run(AGENT_CONFIG_KEPT.map((p) => `${status}\t${p}`).join('\n'));
+    assert.deepEqual(r.approvable.map((f) => f.path), AGENT_CONFIG_KEPT, status);
+    assert.equal(r.blocked.length, 0);
+  }
+  const [finding] = run('M\t.claude/settings.json').approvable;
+  assert.match(finding.message, /what an agent may run or reach/);
+  for (const path of AGENT_CONFIG_KEPT) {
+    assert.ok(isAgentConfig(path), path);
+    assert.ok(!isInstructionFile(path), path);
+  }
+});
+
+test('agent instruction files are not protected by the Guard itself', () => {
+  for (const status of ['A', 'M', 'D']) {
+    const r = run([...INSTRUCTIONS_RELEASED, ...NEVER_AGENT_CONFIG].map((p) => `${status}\t${p}`).join('\n'));
+    assert.deepEqual(r, { blocked: [], approvable: [], generated: [], releaseVersions: [] }, status);
+  }
+  for (const path of INSTRUCTIONS_RELEASED) assert.ok(isInstructionFile(path), path);
+  for (const path of NEVER_AGENT_CONFIG) assert.ok(!isInstructionFile(path), path);
+});
+
+test('a repo protects instruction files with its own list', () => {
+  const cfg = { approval: ['**/CLAUDE.md', '**/AGENTS.md', '.claude/rules/**'], never: ['CLAUDE.local.md'] };
+  const r = run('M\tCLAUDE.md\nA\tpackages/api/AGENTS.md\nM\t.claude/rules/a.md\nM\tCLAUDE.local.md\nM\tdocs/notes.md', cfg);
+  assert.deepEqual(r.approvable.map((f) => f.path), ['CLAUDE.md', 'packages/api/AGENTS.md', '.claude/rules/a.md']);
+  assert.deepEqual(r.blocked.map((f) => f.path), ['CLAUDE.local.md']);
+});
+
+test('a repo list cannot loosen the built-in paths', () => {
+  const paths = ['.claude/settings.json', '.claude/hooks/a.sh', '.mcp.json', '.sandcastle/Dockerfile', '.github/workflows/ci.yml', 'REVIEW.md'];
+  const r = run(paths.map((p) => `M\t${p}`).join('\n'), {
+    generated: ['.claude/**', '.mcp.json', '.sandcastle/**', '.github/**', 'REVIEW.md'],
+    shrinkOnly: ['.claude/settings.json'],
+    immutable: ['.github/**'],
+  });
+  assert.deepEqual(r.approvable.map((f) => f.path), paths);
+  assert.deepEqual(r.generated, []);
+});
+
+// Compatibility characters a case-insensitive file system (APFS) folds onto
+// the real name on checkout: long s (U+017F), ligature st (U+FB06), fullwidth.
+const FOLDED_ONTO_PROTECTED = [
+  '.claude/\u017fettings.json',
+  '.mcp.j\u017fon',
+  '.sandca\ufb06le/x',
+  'apps/web/.claude/\u017fettings.local.json',
+  '.claude/\u017fkills/x/SKILL.md',
+  '.claude/hook\u017f/a.sh',
+  'pkg/.mcp.j\u017fon',
+  '.\u017fandcastle/Dockerfile',
+  '.github/workflow\u017f/ci.yml',
+  '.GitHub/workflow\u017f/ci.yml',
+  'CODEOWNER\u017f',
+  '.gitleak\u017f.toml',
+  '.gitleak\u017fignore',
+  '.\u017femgrepignore',
+  'opencode.j\u017fon',
+  '.opencode/\u017f.md',
+  '.agents/\u017fkills/x/SKILL.md',
+  '.agent\u017f/skills/x/SKILL.md',
+  '.agent\u017f',
+  'REVIEW.\uff4dd',
+  '.\uff43laude/settings.json',
+  '.claude/rule\u017f/.claude/\u017fettings.json',
+  '.claude/rule\u017f',
+];
+
+test('compatibility characters cannot dodge the built-in paths (NFKC, lower case)', () => {
+  for (const status of ['A', 'M', 'D']) {
+    const r = run(FOLDED_ONTO_PROTECTED.map((p) => `${status}\t${p}`).join('\n'));
+    assert.deepEqual(r.approvable.map((f) => f.path), FOLDED_ONTO_PROTECTED, status);
+  }
+  const guarded = protectedByGuard(parseConfig(null));
+  for (const path of FOLDED_ONTO_PROTECTED) assert.ok(guarded(path), path);
+  // Instruction text stays released under the same folding.
+  const released = ['.claude/rule\u017f/a.md', 'CLAUDE.\uff4dd', 'AGENT\u017f.md', '.claude/\uff23LAUDE.md'];
+  assert.deepEqual(run(released.map((p) => `M\t${p}`).join('\n')), { blocked: [], approvable: [], generated: [], releaseVersions: [] });
+  for (const path of released) assert.ok(isInstructionFile(path), path);
+});
+
+test('the repo list is compared after NFKC, on paths and patterns', () => {
+  const cfg = { approval: ['scripts/deploy.sh', 'conf/\ufb01le.json'], never: ['docs/specs/**'], immutable: ['db/migrations/*.sql'] };
+  const r = run('M\tscripts/deploy.\u017fh\nM\tconf/file.json\nM\tdocs/\u017fpecs/a.md\nM\tdb/migrations/1.\u017fql\nM\tScripts/deploy.sh', cfg);
+  assert.deepEqual(r.approvable.map((f) => f.path), ['scripts/deploy.\u017fh', 'conf/file.json', 'db/migrations/1.\u017fql']);
+  assert.deepEqual(r.blocked.map((f) => f.path), ['docs/\u017fpecs/a.md']);
+  const shrink = run('M\tchecks/waiver\u017f.json', { shrinkOnly: ['checks/waivers.json'] }, () => ({ before: '{}', after: '{"a": 1}' }));
+  assert.deepEqual(shrink.approvable.map((f) => f.path), ['checks/waiver\u017f.json']);
+});
+
+const z = (...changes) => changes.map(([status, path]) => `${status}\0${path}\0`).join('');
+const CONTROL_PATHS = [
+  'src/a\nb.ts',
+  'test/x\n.test.js',
+  'src/a\rb.ts',
+  'src/a\tb.ts',
+  'src/a\u0001b.ts',
+  'src/a\u001fb.ts',
+  'src/a\u007fb.ts',
+  'src/a\u0085b.ts',
+  'src/a\u009fb.ts',
+  'src/a\u2028b.ts',
+  'src/a\u2029b.ts',
+  'di\nr/a.ts',
+  'di\u2028r/sub/a.ts',
+  'a/di\u2029r/a.ts',
+  '\n',
+];
+
+test('a path with a control or line-separator character always needs the label', () => {
+  for (const status of ['A', 'M', 'D']) {
+    for (const cfg of [{}, { approval: ['**'] }, { generated: ['**'] }, { immutable: ['**'] }, { shrinkOnly: ['**'] }]) {
+      const r = run(z(...CONTROL_PATHS.map((p) => [status, p]), [status, 'src/plain.ts']), cfg, () => ({ before: '{}', after: '{}' }));
+      const plain = cfg.approval || (cfg.immutable && status !== 'A') || (cfg.shrinkOnly && status !== 'M') ? ['src/plain.ts'] : [];
+      assert.deepEqual(r.approvable.map((f) => f.path), [...CONTROL_PATHS, ...plain], `${status} ${JSON.stringify(cfg)}`);
+      const copy = cfg.generated ? ['src/plain.ts'] : [];
+      assert.deepEqual(r.blocked.map((f) => f.path), status === 'D' ? copy : []);
+      assert.deepEqual(r.generated, status === 'D' ? [] : copy);
+    }
+  }
+  const [finding] = run(z(['A', 'src/a\nb.ts'])).approvable;
+  assert.match(finding.message, /control or line-separator character/);
+  assert.ok(!finding.message.includes('\n'));
+  // `never` still blocks, whatever the label says.
+  const never = run(z(['M', 'docs/a\nb.md'], ['A', 'docs/c\nd.md']), { never: ['docs/**'] });
+  assert.deepEqual(never.blocked.map((f) => f.path), ['docs/a\nb.md']);
+  assert.deepEqual(never.approvable.map((f) => f.path), ['docs/c\nd.md']);
+  for (const path of ['src/a b.ts', 'src/é.ts', 'src/a\u00a0b.ts', 'src/\u200bx.ts']) assert.ok(!hasControlChar(path), JSON.stringify(path));
+});
+
+// One real segment whose NFKC form would read as several segments or as a dot
+// segment: fullwidth solidus U+FF0F, fullwidth backslash U+FF3C, fullwidth
+// full stop U+FF0E, one dot leader U+2024, two dot leader U+2025.
+const UNSAFE_SEGMENT_PATHS = [
+  // would land in the instruction exemption after a whole-path NFKC
+  '.claude/rules\uff0fa.md',
+  '.claude/x\uff0frules/y.md',
+  '.claude/rules\uff0f../settings.json',
+  '.claude/rules/\uff0e\uff0e/settings.json',
+  '.claude/rules/\u2025/settings.json',
+  '.claude/rules/\uff0e/a.md',
+  '.claude/rules/\u2024/a.md',
+  '.claude/rules/a\uff0fb.md',
+  '.claude/rules/a\uff3cb.md',
+  '.claude\uff0fCLAUDE.md',
+  '.claude/\uff0e\uff0e/CLAUDE.md',
+  'x\uff0f.claude/rules/a.md',
+  // under .claude/ and .github/
+  '.claude/a\uff0fsettings.json',
+  '.claude/\uff0e\uff0e/x',
+  '.claude\uff0fsettings.json',
+  '.github/a\uff0fb.yml',
+  '.github/workflows\uff0fci.yml',
+  '.github\uff0fworkflows/ci.yml',
+  '.github/\uff0e\uff0e/src/a.ts',
+  '.agents/skills\uff0fa.md',
+  '.agents\uff0fskills/a.md',
+  // anywhere
+  'src/a\uff0fb.ts',
+  'src/a\uff3cb.ts',
+  'src/a\\b.ts',
+  'src/\uff0e\uff0e/a.ts',
+  'src/\uff0e/a.ts',
+  '\u2024\u2024/a.ts',
+  'CLAUDE\uff0fCLAUDE.md',
+  'a\uff0fCLAUDE.md',
+];
+
+test('a segment that NFKC turns into a separator or a dot segment always needs the label', () => {
+  for (const path of UNSAFE_SEGMENT_PATHS) {
+    assert.ok(hasUnsafeSegment(path), JSON.stringify(path));
+    assert.ok(!isInstructionFile(path), JSON.stringify(path));
+  }
+  for (const status of ['A', 'M', 'D']) {
+    for (const cfg of [{}, { approval: ['**'] }, { generated: ['**'] }, { immutable: ['**'] }, { shrinkOnly: ['**'] }]) {
+      const r = run(z(...UNSAFE_SEGMENT_PATHS.map((p) => [status, p])), cfg, () => ({ before: '{}', after: '{}' }));
+      assert.deepEqual(r.approvable.map((f) => f.path), UNSAFE_SEGMENT_PATHS, `${status} ${JSON.stringify(cfg)}`);
+      assert.deepEqual([r.blocked, r.generated], [[], []]);
+    }
+  }
+  const [finding] = run(z(['A', '.claude/rules\uff0fa.md'])).approvable;
+  assert.match(finding.message, /Unicode normalisation/);
+  const guarded = protectedByGuard(parseConfig(null));
+  const review = protectedForReview(parseConfig(null));
+  for (const path of UNSAFE_SEGMENT_PATHS) assert.ok(guarded(path) && review(path), JSON.stringify(path));
+  // Compatibility characters that keep the segments are judged by the rules as before.
+  for (const path of ['src/\uff41.ts', 'src/a\uff0eb.ts', 'src/\u2026/a.ts', 'src/...x/a.ts', 'src/a\u2215b.ts', 'src/a\u2044b.ts']) {
+    assert.ok(!hasUnsafeSegment(path), JSON.stringify(path));
+    assert.ok(!guarded(path), JSON.stringify(path));
+  }
+  assert.ok(!hasUnsafeSegment('.claude/rules/\uff41.md') && isInstructionFile('.claude/rules/\uff41.md'));
+});
+
+test('a one-segment * agrees with the real segments; never keeps its precedence', () => {
+  // `docs/*` is one real segment here, whatever its normal form looks like.
+  const never = run(z(['M', 'docs/a\uff0fb.md'], ['M', 'docs/\uff0e\uff0e'], ['A', 'docs/c\uff0fd.md'], ['M', 'docs/x/a\uff0fb.md']), { never: ['docs/*'] });
+  assert.deepEqual(never.blocked.map((f) => f.path), ['docs/a\uff0fb.md', 'docs/\uff0e\uff0e']);
+  assert.deepEqual(never.approvable.map((f) => f.path), ['docs/c\uff0fd.md', 'docs/x/a\uff0fb.md']);
+  // A pattern over the normal form matches as well: normalisation only adds matches.
+  const deep = run(z(['M', 'docs\uff0fspecs/a.md']), { never: ['docs/specs/*'] });
+  assert.deepEqual(deep.blocked.map((f) => f.path), ['docs\uff0fspecs/a.md']);
+  const listed = protectedByGuard(parseConfig('{"approval": ["src/*.ts"]}'));
+  assert.ok(listed('src/a\uff0fb.ts'));
+  assert.ok(listed('src/\uff41.ts'));
+  assert.ok(!listed('src/x/a.ts'));
+});
+
+test('approval: ["**"] covers every path, line breaks in file and directory names included', () => {
+  const paths = ['src/a.ts', 'src/a\nb.ts', 'di\nr/a.ts', 'src/a\u2028b.ts', 'di\u2028r/a.ts', 'a\u2029/b\r/c.ts', 'CLAUDE.md', '.claude/rules/a.md', ...UNSAFE_SEGMENT_PATHS];
+  const listed = protectedByGuard(parseConfig('{"approval": ["**"]}'));
+  for (const path of paths) assert.ok(listed(path), JSON.stringify(path));
+  assert.deepEqual(run(z(...paths.map((p) => ['M', p])), { approval: ['**'] }).approvable.map((f) => f.path), paths);
+  // The lists themselves match such a path too, not only the control-character rule.
+  for (const glob of ['**', 'src/**', 'src/*.ts', '**/*.ts']) assert.ok(globToRegExp(glob).test('src/a\nb.ts'), glob);
+  const never = run(z(['M', 'src/a\u2028b.ts']), { never: ['**'] });
+  assert.deepEqual(never.blocked.map((f) => f.path), ['src/a\u2028b.ts']);
+});
+
+test('the Review reads in depth every path the Guard protects, and instruction files', () => {
+  const always = [
+    '.github/workflows/ci.yml',
+    '.github/actions/setup/action.yml',
+    '.github/protected-files.json',
+    '.github/dependabot.yml',
+    '.github/CODEOWNERS',
+    'CODEOWNERS',
+    'docs/CODEOWNERS',
+    'REVIEW.md',
+    '.gitleaks.toml',
+    '.gitleaksignore',
+    '.semgrepignore',
+    '.semgrep/a.yml',
+    '.semgrep.yml',
+    '.semgrep.yaml',
+    '.github/zizmor.yml',
+    'zizmor.yml',
+    'zizmor.yaml',
+  ];
+  const bare = protectedForReview(parseConfig(null));
+  const bareGuard = protectedByGuard(parseConfig(null));
+  for (const path of [...always, ...AGENT_CONFIG_KEPT, ...FOLDED_ONTO_PROTECTED, ...CONTROL_PATHS, ...UNSAFE_SEGMENT_PATHS]) {
+    assert.ok(bare(path), JSON.stringify(path));
+    assert.ok(bareGuard(path), JSON.stringify(path));
+  }
+  // Instruction files: deep for the Review, not protected by the Guard.
+  for (const path of INSTRUCTIONS_RELEASED) {
+    assert.ok(bare(path), path);
+    assert.ok(!bareGuard(path), path);
+  }
+  for (const path of [...NEVER_AGENT_CONFIG, 'src/a.ts', 'README.md', 'src/tempo-tokens.css']) assert.ok(!bare(path), path);
+
+  const cfg = {
+    immutable: ['supabase/migrations/*.sql'],
+    never: ['docs/specs/**'],
+    approval: ['scripts/ds-drift.mjs', '**/CLAUDE.md'],
+    shrinkOnly: ['checks/*-waivers.json', { path: 'pnpm-workspace.yaml', key: 'auditConfig' }],
+    generated: ['src/tempo-tokens.css'],
+  };
+  const listed = protectedForReview(parseConfig(JSON.stringify(cfg)));
+  const listedGuard = protectedByGuard(parseConfig(JSON.stringify(cfg)));
+  const paths = [
+    'supabase/migrations/1.sql',
+    'docs/specs/a.md',
+    'scripts/ds-drift.mjs',
+    'packages/api/CLAUDE.md',
+    'checks/a-waivers.json',
+    'pnpm-workspace.yaml',
+    'src/tempo-tokens.css',
+    ...always,
+    ...AGENT_CONFIG_KEPT,
+  ];
+  for (const path of paths) assert.ok(listed(path) && listedGuard(path), path);
+  assert.ok(listed('AGENTS.md') && !listedGuard('AGENTS.md'));
+  // No path the Guard stops or sends to the generator check is light for the Review.
+  const r = run(paths.map((p) => `M\t${p}`).join('\n'), cfg, () => ({ before: '{}', after: '{"a": 1}' }));
+  const guarded = [...r.blocked, ...r.approvable].map((f) => f.path).concat(r.generated);
+  assert.deepEqual([...guarded].sort(), [...paths].sort());
+  for (const path of guarded) assert.ok(listedGuard(path), path);
 });
 
 test('immutable: adding passes, editing or deleting needs the label', () => {
@@ -444,6 +938,20 @@ test('approval: an invalid protected-files list on the base revokes it', () =>
     assert.equal(await carries(approved, head), true, 'without a list the always-protected paths apply');
   }));
 
+test('approval: agent config belongs to the protected part, instruction files do not', () =>
+  withPullRequest(async ({ dir, commit, approved, carries }) => {
+    const instructions = commit('instructions', { 'packages/api/CLAUDE.md': 'rule\n', '.claude/rules/a.md': 'rule\n' });
+    assert.equal(await carries(approved, instructions), true);
+    const added = commit('hook', { 'packages/api/.claude/hooks/a.sh': 'echo a\n' });
+    assert.equal(await carries(instructions, added), false);
+    assert.deepEqual(
+      (await fingerprintAt('main', added, dir)).map(({ path }) => path),
+      ['.github/workflows/ci.yml', 'packages/api/.claude/hooks/a.sh'],
+    );
+    assert.equal(await carries(added, commit('fix', { 'packages/api/CLAUDE.md': 'another rule\n' })), true);
+    assert.equal(await carries(added, commit('rewrite', { 'packages/api/.claude/hooks/a.sh': 'echo b\n' })), false);
+  }));
+
 test('the workflow only ever removes the approval label', () => {
   const workflow = readFileSync(new URL('../.github/workflows/protected-files.yml', import.meta.url), 'utf8');
   const steps = workflow.split('\n').filter((line) => !/^\s*(#|\/\/)/.test(line));
@@ -502,10 +1010,11 @@ test('isReleasePullRequest: release-please branch, same repository, listed autho
   const pr = {
     headRef: 'release-please--branches--main--components--app',
     author: 'github-actions[bot]',
-    headRepo: 'honzapav/app',
-    repo: 'honzapav/app',
+    headRepo: 'Tempo-Ventures/app',
+    repo: 'Tempo-Ventures/app',
   };
   const config = parseConfig('{}');
+  assert.deepEqual(config.releasePleaseAuthors, ['github-actions[bot]']);
   assert.ok(isReleasePullRequest(pr, config));
   assert.ok(!isReleasePullRequest({ ...pr, headRef: 'feat/bump' }, config), 'another branch');
   assert.ok(!isReleasePullRequest({ ...pr, headRef: 'x-release-please--main' }, config));
@@ -521,25 +1030,34 @@ test('isReleasePullRequest: release-please branch, same repository, listed autho
   assert.throws(() => parseConfig('{"releasePleaseAuthors": [""]}'), /releasePleaseAuthors/);
 });
 
-test('evaluate: a release pull request passes version-only approval paths, not always-protected ones', () => {
+test('evaluate: a release pull request passes version-only approval paths, not built-in ones', () => {
   const files = {
     'apps/desktop/tauri.conf.json': { before: tauri('1.0.0'), after: tauri('1.1.0') },
     '.github/protected-files.json': { before: pkg('1.0.0'), after: pkg('1.1.0') },
+    '.claude/settings.json': { before: pkg('1.0.0'), after: pkg('1.1.0') },
     'deploy/app.json': { before: tauri('1.0.0'), after: tauri('1.1.0', 'Other') },
   };
   const changes = parseNameStatus(
-    'M\tapps/desktop/tauri.conf.json\nM\t.github/protected-files.json\nM\tdeploy/app.json\nA\tdeploy/new.json',
+    'M\tapps/desktop/tauri.conf.json\nM\t.github/protected-files.json\nM\t.claude/settings.json\nM\tdeploy/app.json\nA\tdeploy/new.json',
   );
-  const config = parseConfig('{"approval": ["**/tauri.conf.json", "deploy/**"]}');
+  const config = parseConfig('{"approval": ["**/tauri.conf.json", "deploy/**", "**/settings.json", ".github/**"]}');
   const release = evaluate(changes, config, (p) => files[p], null, true);
   assert.deepEqual(release.releaseVersions, ['apps/desktop/tauri.conf.json']);
   assert.deepEqual(
     release.approvable.map((f) => f.path),
-    ['.github/protected-files.json', 'deploy/app.json', 'deploy/new.json'],
+    ['.github/protected-files.json', '.claude/settings.json', 'deploy/app.json', 'deploy/new.json'],
   );
   const other = evaluate(changes, config, (p) => files[p], null, false);
   assert.deepEqual(other.releaseVersions, []);
-  assert.equal(other.approvable.length, 4);
+  assert.equal(other.approvable.length, 5);
+});
+
+test('fingerprint: the release exception does not change the protected part', () => {
+  const changes = parseNameStatus('M\tapps/desktop/tauri.conf.json');
+  const config = parseConfig('{"approval": ["**/tauri.conf.json"]}');
+  const read = () => ({ before: tauri('1.0.0'), after: tauri('1.1.0') });
+  const entries = fingerprint(changes, config, read, null, () => 'b', () => 'h');
+  assert.deepEqual(entries, [{ path: 'apps/desktop/tauri.conf.json', base: 'b', blob: 'h' }]);
 });
 
 // The checker as the workflow runs it, in a repository whose pull request
@@ -575,8 +1093,8 @@ async function withRelease(branch, files, env, body) {
         HUMAN_APPROVED: '0',
         HEAD_REF: branch,
         PR_AUTHOR: 'github-actions[bot]',
-        HEAD_REPO: 'honzapav/app',
-        REPO: 'honzapav/app',
+        HEAD_REPO: 'Tempo-Ventures/app',
+        REPO: 'Tempo-Ventures/app',
         ...env,
       },
     });
@@ -601,6 +1119,12 @@ test('release pull request: another field of tauri.conf.json still needs the lab
     assert.doesNotMatch(stdout, /::error /);
   }));
 
+test('release pull request: a built-in path still needs the label', () =>
+  withRelease(RELEASE_BRANCH, { '.github/dependabot.yml': 'version: 2\n' }, {}, ({ status, stdout }) => {
+    assert.equal(status, WAITING_FOR_APPROVAL, stdout);
+    assert.match(stdout, /::warning file=\.github\/dependabot\.yml::/);
+  }));
+
 test('release pull request: a version-only change from another branch or author needs the label', async () => {
   for (const [branch, env] of [
     ['feat/bump-version', {}],
@@ -623,6 +1147,19 @@ test('release pull request: the label still approves what the exception does not
     ({ status, stdout }) => assert.equal(status, 0, stdout),
   ));
 
+test('the workflow passes the pull request identity for the release exception', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/protected-files.yml', import.meta.url), 'utf8');
+  const job = workflow.slice(workflow.indexOf('\n  protected-files:\n'));
+  for (const line of [
+    'HEAD_REF: ${{ github.head_ref }}',
+    'PR_AUTHOR: ${{ github.event.pull_request.user.login }}',
+    'HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}',
+    'REPO: ${{ github.repository }}',
+  ]) {
+    assert.ok(job.includes(line), line);
+  }
+});
+
 // Waiting for a human is not a failure: the job passes, only Human approval is skipped.
 
 test('exitCode: blocked paths fail, unapproved paths only wait, nothing passes', () => {
@@ -638,4 +1175,11 @@ test('the workflow passes while waiting and an approval carries only from a run 
   assert.match(workflow, /- name: Human approval\n\s+if: \$\{\{ steps\.check\.outputs\.approval != 'waiting' \}\}/);
   assert.match(workflow, /select\(\.name == "Human approval"\)\]\[0\]\.conclusion == "success"/);
   assert.match(workflow, /actions\/runs\/\$\{verdict#ok \}\/jobs/);
+});
+
+test('approvalLine: a path with a line break cannot start a workflow command', () => {
+  const line = approvalLine(false, 'the protected part changed: a\n::set-output name=approval::kept\nb');
+  assert.equal(line.split('\n').length, 1);
+  assert.doesNotMatch(line, /\n::/);
+  assert.match(approvalLine(true, 'same'), /^Approval kept: same\.$/);
 });

@@ -1,0 +1,9 @@
+{
+  "name": "ci-recipe-review",
+  "private": true,
+  "type": "module",
+  "description": "Závislosti kontroly Review; lockfile se vkládá do .github/workflows/review.yml.",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0"
+  }
+}
