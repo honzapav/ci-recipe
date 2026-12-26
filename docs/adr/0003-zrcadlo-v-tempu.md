@@ -1,6 +1,6 @@
 # ADR-0003: Jeden recept ve dvou repech, Tempo-Ventures/ci-recipe je zrcadlo
 
-Stav: přijat
+Stav: nahrazen ADR-0004
 Datum: 2026-12-23
 
 ## Kontext

@@ -21,10 +21,10 @@ concurrency:
 jobs:
   guard:
     name: Guard
-    # Pull requests belong to the source; the mirror changes only by mirroring (docs/adr/0003-zrcadlo-v-tempu.md).
-    if: github.repository == 'honzapav/ci-recipe'
+    # Pull requests belong to the source; the public copy changes only by Publish (docs/adr/0004-zdroj-v-tempu.md).
+    if: github.repository == 'Tempo-Ventures/ci-recipe'
     permissions:
       contents: read
       actions: read # only the Revoke approval job: the workflow run on the previous head
       pull-requests: write # only the Revoke approval job
-    uses: honzapav/ci-recipe/.github/workflows/protected-files.yml@main # zizmor: ignore[unpinned-uses] ADR-0002: the merged checker judges the pull request
+    uses: Tempo-Ventures/ci-recipe/.github/workflows/protected-files.yml@main # zizmor: ignore[unpinned-uses] ADR-0002: the merged checker judges the pull request

@@ -2,6 +2,10 @@
 
 Verze označuje tag `vX.Y.Z`, který vytváří Honza po merge.
 
+## v2.1.0
+
+- Recept se edituje v `Tempo-Ventures/ci-recipe`; workflow `publish.yml` ho po každé změně a každou hodinu kopíruje do veřejného `honzapav/ci-recipe` (ADR-0004). Workflow `mirror.yml` zaniká. PR do veřejné kopie shodí Self-check.
+
 ## v2.0.0
 
 - `honzapav/ci-recipe` a `Tempo-Ventures/ci-recipe` mají stejný obsah. Zdrojem je `honzapav/ci-recipe`, Tempo recept je zrcadlo: workflow `mirror.yml` do něj každých 15 minut zkopíruje `main` zdroje a self-check zrcadla shodí CI, když se obsah liší (ADR-0003). Historie verzí níže je historie Tempo receptu; osobní recept měl do v1.7.0 vlastní číslování a je jejím podmnožinou.

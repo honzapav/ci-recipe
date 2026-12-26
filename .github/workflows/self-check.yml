@@ -1,8 +1,8 @@
 # Checks of the recipe itself: the protected-files checker's tests, the tests
 # of the Review check (stub model and stub GitHub, no API call), the embedded
 # copies in protected-files.yml and review.yml, actionlint, and the recipe's own
-# security scans (Gitleaks, Semgrep, zizmor) through ci.yml. In the mirror
-# (Tempo-Ventures/ci-recipe) also that its content equals the source's main.
+# security scans (Gitleaks, Semgrep, zizmor) through ci.yml. In the published copy
+# (honzapav/ci-recipe) every pull request fails: changes go to Tempo-Ventures/ci-recipe.
 name: Self-check
 
 on:
@@ -51,15 +51,11 @@ jobs:
         run: node --test review/review.test.mjs
       - name: Embedded copies are current
         run: node scripts/embed-checker.mjs --check
-      - name: The mirror has the content of its source
-        if: github.repository == 'Tempo-Ventures/ci-recipe'
+      - name: Changes go to the source
+        if: github.repository == 'honzapav/ci-recipe' && github.event_name == 'pull_request'
         run: |
-          git fetch --no-tags --depth=1 https://github.com/honzapav/ci-recipe.git main
-          if ! git diff --quiet FETCH_HEAD HEAD; then
-            git diff --stat FETCH_HEAD HEAD
-            echo "::error::Tempo-Ventures/ci-recipe differs from honzapav/ci-recipe main. Change the source; the Mirror workflow copies it here (docs/adr/0003-zrcadlo-v-tempu.md)."
-            exit 1
-          fi
+          echo "::error::honzapav/ci-recipe is a published copy. Open the pull request in Tempo-Ventures/ci-recipe; Publish copies it here (docs/adr/0004-zdroj-v-tempu.md)."
+          exit 1
       - name: actionlint
         env:
           ACTIONLINT_VERSION: 1.7.12

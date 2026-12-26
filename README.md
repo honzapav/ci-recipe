@@ -1,6 +1,6 @@
 # CI recept
 
-Společné CI pro repozitáře účtů `honzapav` a `Tempo-Ventures`. Zdrojem je `honzapav/ci-recipe`. `Tempo-Ventures/ci-recipe` je jeho zrcadlo se stejným obsahem (ADR-0003). Repa `Tempo-Ventures` volají zrcadlo, ostatní zdroj. Repo volá recept jako reusable workflow (`workflow_call`) z větve `main` (ADR-0002). Recept nemá kód aplikací. Kontroly CI nemají secrets a běží s tokenem jen pro čtení; kontrola Review používá secret `ANTHROPIC_API_KEY` a zapisuje komentáře, issues a souhrn své kontroly (viz Review).
+Společné CI pro repozitáře účtů `honzapav` a `Tempo-Ventures`. Recept se edituje v `Tempo-Ventures/ci-recipe`; `honzapav/ci-recipe` je jeho veřejná kopie se stejným obsahem (ADR-0004). Repa `Tempo-Ventures` volají Tempo recept, ostatní veřejnou kopii. Repo volá recept jako reusable workflow (`workflow_call`) z větve `main` (ADR-0002). Recept nemá kód aplikací. Kontroly CI nemají secrets a běží s tokenem jen pro čtení; kontrola Review používá secret `ANTHROPIC_API_KEY` a zapisuje komentáře, issues a souhrn své kontroly (viz Review).
 
 ## Co recept spouští
 
@@ -396,13 +396,13 @@ Dependabot je nastavení repa, recept ho nespouští. Šablona `templates/depend
 
 ## Změna receptu a nové verze
 
-1. Změna jde přes PR do `honzapav/ci-recipe`. Zrcadlo se mění jen zrcadlením (workflow `mirror.yml`, každých 15 minut a ručně), PR do něj se neotevírají. Každý PR potřebuje štítek `human-approved` od Honzy (`.github/protected-files.json` uvádí všechny cesty, kontrola `Guard / Protected files` z `guard.yml`) a zelený `Self-check`.
-2. Merge do `main` je okamžitě účinný ve všech repech, která volají zdroj, a do 15 minut ve všech, která volají zrcadlo (ADR-0002, ADR-0003). Změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.
+1. Změna jde přes PR do `Tempo-Ventures/ci-recipe`. Veřejná kopie se mění jen workflow `publish.yml` (po každé změně `main` a každou hodinu); PR do ní shodí Self-check. Každý PR potřebuje štítek `human-approved` od Honzy (`.github/protected-files.json` uvádí všechny cesty, kontrola `Guard / Protected files` z `guard.yml`) a zelený `Self-check`.
+2. Merge do `main` je okamžitě účinný v repech `Tempo-Ventures` a po doběhnutí Publish ve všech, která volají veřejnou kopii (ADR-0002, ADR-0004). Změna vstupů, oprávnění nebo názvů kontrol musí být zpětně slučitelná.
 3. Po merge Honza vytvoří tag `vX.Y.Z` na merge commitu jako značku v historii. Tagy jinak nikdo nevytváří; verzi, kterou repa používají, neurčují.
-4. Runner AIQ čte kontrolu chráněných souborů (`checker/protected-files.mjs`) při běhu z `main` zdroje; změna platí v runneru bez dalšího kroku.
+4. Runner AIQ čte kontrolu chráněných souborů (`checker/protected-files.mjs`) při běhu z `main` veřejné kopie; změna platí v runneru po doběhnutí Publish.
 5. Standard review je `review/standard-review.md`.
 
-Kontrola chráněných souborů je v `checker/protected-files.mjs`, kontrola Review v `review/` (`review.mjs`, standard, `package.json` a `package-lock.json` se SDK Anthropic). Do `protected-files.yml` a `review.yml` se vkládají příkazem `node scripts/embed-checker.mjs` (reusable workflow si nemůže stáhnout soubory z privátního zrcadla). CI receptu (`self-check.yml`) hlídá, že vložené kopie odpovídají, že zrcadlo má stejný obsah jako zdroj, spouští testy obou kontrol, actionlint a vlastní Gitleaks, Semgrep a zizmor.
+Kontrola chráněných souborů je v `checker/protected-files.mjs`, kontrola Review v `review/` (`review.mjs`, standard, `package.json` a `package-lock.json` se SDK Anthropic). Do `protected-files.yml` a `review.yml` se vkládají příkazem `node scripts/embed-checker.mjs` (reusable workflow si nemůže stáhnout soubory ze soukromého Tempo receptu). CI receptu (`self-check.yml`) hlídá, že vložené kopie odpovídají, že do veřejné kopie nejde PR, spouští testy obou kontrol, actionlint a vlastní Gitleaks, Semgrep a zizmor.
 
 Testy Review (`node --test review/review.test.mjs` po `npm ci` v `review/`) běží nad náhradou modelu i GitHubu a API nevolají. Skutečné volání modelu spouští jen ručně workflow `Review live` (`review-live.yml`, Actions → Run workflow): posoudí pevný ukázkový PR, na GitHub nic nezapíše a vypíše verdikt a spotřebu tokenů. Stojí peníze z API.
 

@@ -1,0 +1,61 @@
+# Publish: copies this repo, the source of the recipe, to the public honzapav/ci-recipe
+# after every change of main and every hour (docs/adr/0004-zdroj-v-tempu.md). The public
+# repo is never edited by hand; a change made there is overwritten by the next run.
+# PUBLIC_RECIPE_TOKEN (a secret of this repo) may write contents and workflows of
+# honzapav/ci-recipe only.
+name: Publish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to honzapav/ci-recipe
+    if: github.repository == 'Tempo-Ventures/ci-recipe' && github.ref == 'refs/heads/main'
+    runs-on: ${{ github.repository_owner == 'Tempo-Ventures' && 'ubicloud-standard-2' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    steps:
+      - name: The publish token is set
+        env:
+          PUBLIC_RECIPE_TOKEN: ${{ secrets.PUBLIC_RECIPE_TOKEN }}
+        run: |
+          if [ -z "$PUBLIC_RECIPE_TOKEN" ]; then
+            echo "::error::The secret PUBLIC_RECIPE_TOKEN is missing; honzapav/ci-recipe does not follow this repo."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: honzapav/ci-recipe
+          ref: main
+          path: public
+          token: ${{ secrets.PUBLIC_RECIPE_TOKEN }}
+          persist-credentials: true # zizmor: ignore[artipacked] the next step pushes the published tree
+      - name: Copy this repo to honzapav/ci-recipe
+        working-directory: public
+        run: |
+          git rm -rq --ignore-unmatch .
+          git -C ../source archive HEAD | tar -x
+          git add -A
+          if git diff --cached --quiet; then
+            echo "honzapav/ci-recipe has the content of Tempo-Ventures/ci-recipe@$GITHUB_SHA."
+            exit 0
+          fi
+          git -c user.name="ci-recipe publish" -c user.email="ci-recipe-publish@users.noreply.github.com" \
+            commit -qm "Publish Tempo-Ventures/ci-recipe@$GITHUB_SHA"
+          git push origin HEAD:main
+          echo "Published Tempo-Ventures/ci-recipe@$GITHUB_SHA."
